@@ -220,8 +220,6 @@ def calculate_pid_adjustment(
                 MAX_CUMULATIVE_DRIFT_PCT,
             )
         new_kp, new_ki, new_kd = clipped
-        # The drift envelope must not undo the absolute P gain limit.
-        new_kp = max(PID_LIMITS["kp_min"], min(PID_LIMITS["kp_max"], new_kp))
         if all(
             math.isclose(new, cur, rel_tol=1e-6, abs_tol=1e-9)
             for new, cur in ((new_kp, current_kp), (new_ki, current_ki), (new_kd, current_kd))
