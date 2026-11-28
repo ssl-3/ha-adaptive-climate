@@ -304,7 +304,8 @@ class TestPIDController:
         assert pid._input_time is not None
         assert pid._last_input is not None
 
-        # Switch to OFF mode
+        # Record output before switching OFF for bumpless transfer.
+        previous_output = pid._output
         pid.mode = "OFF"
 
         # Samples should still exist (OFF mode doesn't clear)
@@ -326,9 +327,12 @@ class TestPIDController:
         # P is available immediately even when sample history was cleared.
         output1, changed1 = pid.calc(input_val=21.0, set_point=22.0, input_time=200.0)
         assert changed1 is True
-        assert output1 == pytest.approx(pid._Kp)
+        assert pid.proportional == pytest.approx(10.0)
+        assert pid.derivative == pytest.approx(0.0)
+        assert pid.integral == pytest.approx(5.0)
+        assert output1 == pytest.approx(previous_output)
 
-        # Second call should have P term responding to measurement change
+        # Second call at the same error retains P and accumulates I.
         output2, changed2 = pid.calc(input_val=21.0, set_point=22.0, input_time=210.0, last_input_time=200.0)
         assert changed2 is True
         # Integral should start accumulating with positive error
