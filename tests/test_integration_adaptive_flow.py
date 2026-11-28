@@ -470,13 +470,15 @@ def test_adaptive_pid_applied_to_controller(adaptive_learner, pid):
     assert pid._Kd == result["kd"]
 
     # Verify PID still works after update
-    # First call initializes PID (P=0 with P-on-M since no previous measurement)
-    output1, updated1 = pid.calc(19.0, 21.0, input_time=0.0, last_input_time=None)
+    # Exercise a small enough error to leave headroom for integration.
+    error = min(0.5, 25.0 / max(pid._Kp, 1.0))
+    output1, updated1 = pid.calc(21.0 - error, 21.0, input_time=0.0, last_input_time=None)
     assert updated1 is True
-    # Second call allows integral to accumulate
-    output2, updated2 = pid.calc(19.0, 21.0, input_time=60.0, last_input_time=0.0)
+    assert pid.proportional == pytest.approx(pid._Kp * error)
+    assert output1 < 100.0
+    output2, updated2 = pid.calc(21.0 - error, 21.0, input_time=60.0, last_input_time=0.0)
     assert updated2 is True
-    assert pid.integral > 0  # Should have integral accumulation with positive error
+    assert pid.integral > 0
 
 
 # =============================================================================
