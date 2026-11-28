@@ -75,6 +75,7 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Optional(const.CONF_AUTO_APPLY_PID, default=True): cv.boolean,
         vol.Optional(const.CONF_AREA_M2): vol.Coerce(float),
         vol.Optional(const.CONF_MAX_POWER_W): vol.Coerce(float),
+        vol.Optional(const.CONF_HEATER_THERMAL_TIME_CONSTANT): vol.All(vol.Coerce(float), vol.Range(min=0, max=86400)),
         vol.Optional(const.CONF_CEILING_HEIGHT, default=const.DEFAULT_CEILING_HEIGHT): vol.Coerce(float),
         # Actuator wear tracking
         vol.Optional(const.CONF_HEATER_RATED_CYCLES): vol.Coerce(int),
@@ -409,6 +410,7 @@ async def async_setup_platform(hass: HomeAssistant, config: ConfigType, async_ad
         or domain_data.get("window_rating", const.DEFAULT_WINDOW_RATING),
         floor_construction=config.get(const.CONF_FLOOR_CONSTRUCTION),
         max_power_w=config.get(const.CONF_MAX_POWER_W),
+        heater_thermal_time_constant=config.get(const.CONF_HEATER_THERMAL_TIME_CONSTANT),
         supply_temperature=domain_data.get("supply_temperature"),
         # PID / adaptive
         derivative_filter_alpha=config.get(const.CONF_DERIVATIVE_FILTER),

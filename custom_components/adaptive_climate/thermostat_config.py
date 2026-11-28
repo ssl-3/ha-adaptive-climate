@@ -124,6 +124,7 @@ class AdaptiveThermostatConfig:
     window_rating: str = DEFAULT_WINDOW_RATING
     floor_construction: dict | None = None
     max_power_w: float | None = None
+    heater_thermal_time_constant: float | None = None  # seconds, None preserves legacy recovery behavior
     supply_temperature: float | None = None
 
     # ── PID / adaptive ────────────────────────────────────────────────────────
