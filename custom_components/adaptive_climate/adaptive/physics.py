@@ -10,10 +10,10 @@ from collections import deque
 from dataclasses import dataclass
 
 try:
-    from ..const import HeatingType
+    from ..const import HeatingType, PID_LIMITS
 except ImportError:
     # Fallback for test environment
-    from custom_components.adaptive_climate.const import HeatingType
+    from custom_components.adaptive_climate.const import HeatingType, PID_LIMITS
 
 # Re-export floor physics functions for backward compatibility
 from .floor_physics import (
@@ -443,6 +443,42 @@ def calculate_initial_pid(
     # not absolute heating capacity or supply temperature
 
     return (round(Kp, 4), round(Ki, 5), round(Kd, 2))
+
+# Initial positional P calibration. The legacy profiles contain relative gains
+# calibrated for a measurement-difference controller, not a positional P term.
+# A relative gain of 1 maps to 36 percentage points/°C (20/°F).
+# These are provisional, conservative commissioning bounds, not learned plant gains.
+POSITIONAL_KP_SCALE_C = 36.0
+POSITIONAL_KP_MIN_C = 18.0
+POSITIONAL_KP_MAX_C = 90.0
+
+
+def positional_initial_kp(relative_kp: float, temperature_unit: str = "°C") -> float:
+    """Convert the legacy relative P profile to a bounded native-unit P gain."""
+    kp_c = min(POSITIONAL_KP_MAX_C, max(POSITIONAL_KP_MIN_C, relative_kp * POSITIONAL_KP_SCALE_C))
+    kp = kp_c * (5.0 / 9.0 if temperature_unit == "°F" else 1.0)
+    return round(min(PID_LIMITS["kp_max"], max(PID_LIMITS["kp_min"], kp)), 4)
+
+
+def calculate_initial_control_pid(
+    thermal_time_constant: float,
+    heating_type: str = "floor_hydronic",
+    area_m2: float | None = None,
+    max_power_w: float | None = None,
+    supply_temperature: float | None = None,
+    *,
+    temperature_unit: str = "°C",
+) -> tuple[float, float, float]:
+    """Calculate commissioning gains for the positional PID controller.
+
+    Preserve the relative thermal profile and existing I/D calibration.
+    Scale P for the actual temperature-error unit used by the controller.
+    """
+    kp, ki, kd = calculate_initial_pid(
+        thermal_time_constant, heating_type, area_m2, max_power_w, supply_temperature
+    )
+    return positional_initial_kp(kp, temperature_unit), ki, kd
+
 
 
 def calculate_initial_pwm_period(heating_type: str = "floor_hydronic") -> int:

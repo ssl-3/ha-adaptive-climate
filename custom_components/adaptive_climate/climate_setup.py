@@ -433,7 +433,7 @@ async def async_setup_platform(hass: HomeAssistant, config: ConfigType, async_ad
         # Night setback
         night_setback_config=config.get(const.CONF_NIGHT_SETBACK),
         # Setpoint boost
-        setpoint_boost=config.get(const.CONF_SETPOINT_BOOST, True),
+        setpoint_boost=config.get(const.CONF_SETPOINT_BOOST, False),
         setpoint_boost_factor=config.get(const.CONF_SETPOINT_BOOST_FACTOR),
         setpoint_debounce=config.get(const.CONF_SETPOINT_DEBOUNCE, const.DEFAULT_SETPOINT_DEBOUNCE),
     )

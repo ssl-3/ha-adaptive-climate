@@ -345,6 +345,11 @@ class PIDTuningManagerState(ThermostatState, Protocol):
 
     # Additional properties needed for PID tuning
     @property
+    def temperature_unit(self) -> str:
+        """Return the native temperature unit used by the PID controller."""
+        ...
+
+    @property
     def _area_m2(self) -> float | None:
         """Return the room area in square meters."""
         ...
