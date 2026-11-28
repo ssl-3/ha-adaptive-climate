@@ -58,7 +58,7 @@ class PID:
         integral_exp_decay_tau=None,
         heating_type="radiator",
     ):
-        """A proportional-integral-derivative controller using P-on-M (proportional-on-measurement).
+        """A PID controller using proportional-on-error and derivative-on-measurement.
         :param kp: Proportional coefficient.
         :type kp: float
         :param ki: Integral coefficient in units of %/(°C·hour).
@@ -646,13 +646,9 @@ class PID:
         else:
             self._external = 0.0
 
-        # Calculate proportional term using P-on-M (proportional-on-measurement)
-        # P-on-M: proportional term based on negative derivative of measurement
-        # This eliminates output spikes when setpoint changes
-        if self._last_input is not None and self._dt != 0:
-            self._proportional = -self._Kp * self._input_diff
-        else:
-            self._proportional = 0.0
+        # Positional proportional-on-error. Unlike the derivative term, P
+        # responds to a persistent error even when the measurement is steady.
+        self._proportional = self._Kp * self._error
 
         # Apply bumpless transfer if transitioning from OFF to AUTO
         # This must be done after P and E terms are calculated but before integral updates
@@ -664,7 +660,7 @@ class PID:
         if self._dt >= MIN_DT_FOR_DERIVATIVE:
             # Back-calculation anti-windup: prevent windup when saturated AND error drives further saturation
             # Allow wind-down when error opposes saturation (e.g., saturated high but error negative)
-            # P-on-M: integrate continuously, no reset on setpoint change
+            # Integrate continuously; do not reset on setpoint change
             # Directional saturation check: only block integration when saturated AND error drives further saturation
             saturated_high = self._last_output >= self._out_max and self._error > 0
             saturated_low = self._last_output <= self._out_min and self._error < 0
