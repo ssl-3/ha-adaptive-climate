@@ -25,6 +25,7 @@ class MockPIDTuningManagerState:
         self._zone_id = "test_zone"
 
         # Temperature properties
+        self.temperature_unit = "°C"
         self.current_temperature = 20.0
         self.target_temperature = 21.0
         self._ext_temp = 10.0

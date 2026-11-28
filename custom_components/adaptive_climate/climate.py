@@ -30,6 +30,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .adaptive.physics import calculate_thermal_time_constant, calculate_initial_pid
+from .adaptive.commissioning import commissioning_kp
 from .adaptive.night_setback import NightSetback
 from .adaptive.contact_sensors import ContactSensorHandler, ContactAction
 from .adaptive.humidity_detector import HumidityDetector
@@ -377,12 +378,15 @@ class AdaptiveThermostat(
                 area_m2=self._area_m2,
                 heating_type=self._heating_type,
             )
-            kp, ki, kd = calculate_initial_pid(
+            _, ki, kd = calculate_initial_pid(
                 self._thermal_time_constant,
                 self._heating_type,
                 self._area_m2,
                 self._max_power_w,
                 self._supply_temperature,
+            )
+            kp = commissioning_kp(
+                self._heating_type, self._area_m2, self._max_power_w, temperature_unit=self._unit
             )
 
             # Log power and supply temp scaling info if configured
@@ -405,10 +409,13 @@ class AdaptiveThermostat(
             self._thermal_time_constant = None
 
             # Use fallback defaults
-            kp = 0.5
+            kp = commissioning_kp(self._heating_type, temperature_unit=self._unit)
             ki = 0.01
             kd = 5.0
             _LOGGER.warning("%s: No area_m2 configured, using default PID values", self.unique_id)
+
+        # Keep commissioning gains separate from values restored from learned history.
+        self._commissioning_gains = (kp, ki, kd)
 
         # Initialize KeLearner (will be configured properly in async_added_to_hass)
         self._ke_learner: KeLearner | None = None
@@ -527,20 +534,17 @@ class AdaptiveThermostat(
                     zone_data["milestone_tracker"] = milestone_tracker
                     _LOGGER.info("%s: Learning milestone tracker initialized", self.entity_id)
 
-        # Set physics baseline for adaptive learning after PID values are finalized
-        # (either restored from previous state or calculated from physics in __init__)
-        if coordinator and self._zone_id and self._area_m2:
+        # Anchor adaptive drift to commissioning gains, not the last learned gains.
+        if coordinator and self._zone_id:
             zone_data = coordinator.get_zone_data(self._zone_id)
             if zone_data:
                 adaptive_learner = zone_data.get("adaptive_learner")
                 if adaptive_learner:
-                    adaptive_learner.set_physics_baseline(self._kp, self._ki, self._kd)
+                    adaptive_learner.set_physics_baseline(*self._commissioning_gains)
                     _LOGGER.info(
                         "%s: Set physics baseline for adaptive learning (Kp=%.4f, Ki=%.5f, Kd=%.3f)",
                         self.entity_id,
-                        self._kp,
-                        self._ki,
-                        self._kd,
+                        *self._commissioning_gains,
                     )
                     # The integral-decay safety net stays on until learning reaches tuned/optimized
                     safety_net_count = adaptive_learner.get_safety_net_auto_apply_count()
