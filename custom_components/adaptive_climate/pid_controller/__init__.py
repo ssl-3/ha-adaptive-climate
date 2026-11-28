@@ -36,6 +36,63 @@ BUMPLESS_TRANSFER_THRESHOLD = 2.0
 DEAD_TIME_INTEGRAL_RATE = 0.25
 
 
+# Recovery policy in physical temperature-difference units, not native units.
+# A projected deficit of >=1 K warrants full allowed output. The demand
+# declines continuously to zero as the predicted deficit approaches zero.
+# These are commissioning policy choices, not estimates of any specific room.
+RECOVERY_FULL_DEFICIT_K = 1.0
+RECOVERY_RATE_WINDOW_S = 120.0
+RECOVERY_RATE_FILTER_S = 120.0
+RECOVERY_MAX_GAP_S = 600.0
+
+
+class ThermalRecovery:
+    """Estimate a short-term coast allowance and compute a heating demand floor.
+
+    This is a conservative first-order proxy, not a learned plant model:
+    room warming rate times heater thermal time constant approximates
+    residual temperature rise. Background gains/losses are not identified.
+    """
+
+    def __init__(self, heater_tau_s: float, temperature_unit: str = "°C"):
+        if not math.isfinite(heater_tau_s) or heater_tau_s < 0:
+            raise ValueError("Heater thermal time constant must be finite and nonnegative")
+        self._tau_s = heater_tau_s
+        self._native_to_k = 5.0 / 9.0 if temperature_unit == "°F" else 1.0
+        self.reset()
+
+    def reset(self):
+        self._anchor_temp = None
+        self._anchor_time = None
+        self._last_time = None
+        self._rate_k_s = 0.0
+
+    def demand(self, temperature, error, timestamp, maximum, transport_delay_s=0.0):
+        """Return a demand floor in output units, limited to [0, maximum]."""
+        temperature_k = temperature * self._native_to_k
+        if (
+            self._last_time is None
+            or timestamp < self._last_time
+            or timestamp - self._last_time > RECOVERY_MAX_GAP_S
+        ):
+            self.reset()
+            self._anchor_temp = temperature_k
+            self._anchor_time = timestamp
+        self._last_time = timestamp
+        elapsed = timestamp - self._anchor_time
+        if elapsed >= RECOVERY_RATE_WINDOW_S:
+            rate = (temperature_k - self._anchor_temp) / elapsed
+            alpha = -math.expm1(-elapsed / RECOVERY_RATE_FILTER_S)
+            self._rate_k_s += alpha * (rate - self._rate_k_s)
+            self._anchor_temp = temperature_k
+            self._anchor_time = timestamp
+
+        coast_k = max(0.0, self._rate_k_s) * (self._tau_s + max(0.0, transport_delay_s))
+        projected_deficit_k = error * self._native_to_k - coast_k
+        fraction = min(1.0, max(0.0, projected_deficit_k / RECOVERY_FULL_DEFICIT_K))
+        return maximum * fraction
+
+
 # Based on Arduino PID Library
 # See https://github.com/br3ttb/Arduino-PID-Library
 class PID:
@@ -57,6 +114,8 @@ class PID:
         integral_decay_multiplier=1.5,
         integral_exp_decay_tau=None,
         heating_type="radiator",
+        heater_thermal_time_constant=None,
+        temperature_unit="°C",
     ):
         """A PID controller using proportional-on-error and derivative-on-measurement.
         :param kp: Proportional coefficient.
@@ -138,6 +197,11 @@ class PID:
         self._integral_exp_decay_tau = integral_exp_decay_tau
         self._heating_type = heating_type
         self._auto_apply_count = 0
+        self._thermal_recovery = (
+            ThermalRecovery(heater_thermal_time_constant, temperature_unit)
+            if heater_thermal_time_constant is not None
+            else None
+        )
         # Clamping state tracking for learning feedback
         self._was_clamped = False
         self._clamp_reason = None  # 'tolerance' or 'safety_net'
@@ -460,6 +524,8 @@ class PID:
         self._last_input = None
         self._last_input_time = None
         self._derivative_filtered = 0.0
+        if self._thermal_recovery is not None:
+            self._thermal_recovery.reset()
 
     def set_auto_apply_count(self, count):
         """Set the auto-apply count for tracking PID adjustments.
@@ -650,6 +716,25 @@ class PID:
         # responds to a persistent error even when the measurement is steady.
         self._proportional = self._Kp * self._error
 
+        # Compute a continuous recovery demand, only for configured heating-only
+        # output ranges. It cannot bypass HVAC off, pause, sensor safety or
+        # actuator limits, which are enforced outside this PID calculation.
+        recovery_demand = 0.0
+        recovery_enabled = (
+            self._thermal_recovery is not None
+            and self._out_min >= 0
+            and math.isfinite(self._out_max)
+            and self._out_max > 0
+        )
+        if recovery_enabled:
+            recovery_demand = self._thermal_recovery.demand(
+                input_val,
+                self._error,
+                self._input_time,
+                self._out_max,
+                (self._transport_delay or 0.0) * 60.0,
+            )
+
         # Apply bumpless transfer if transitioning from OFF to AUTO
         # This must be done after P and E terms are calculated but before integral updates
         if self.has_transfer_state:
@@ -664,7 +749,11 @@ class PID:
             # Directional saturation check: only block integration when saturated AND error drives further saturation
             saturated_high = self._last_output >= self._out_max and self._error > 0
             saturated_low = self._last_output <= self._out_min and self._error < 0
-            if not (saturated_high or saturated_low):
+            # Do not charge the integral to manufacture demand already supplied
+            # by the recovery floor. Preserve the existing maintenance bias.
+            pid_demand = self._proportional + self._integral + self._derivative + self._external - self._feedforward
+            recovery_supplies_demand = recovery_enabled and self._error > 0 and recovery_demand > pid_demand
+            if not (saturated_high or saturated_low or recovery_supplies_demand):
                 # Convert dt from seconds to hours for dimensional correctness
                 # Ki has units of %/(°C·hour), so dt must be in hours
                 dt_hours = self._dt / 3600.0
@@ -762,6 +851,9 @@ class PID:
         # Formula: output = P + I + D + E - F
         # Feedforward (F) is subtracted to reduce output when thermal coupling provides heat
         output = self._proportional + self._integral + self._derivative + self._external - self._feedforward
+
+        if recovery_enabled and self._error > 0:
+            output = max(output, recovery_demand)
 
         # Clamp output to 0 when beyond tolerance threshold
         # Heating: temp beyond cold_tolerance above setpoint (error < -cold_tolerance) → no heating

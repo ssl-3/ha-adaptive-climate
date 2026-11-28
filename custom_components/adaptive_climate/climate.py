@@ -470,6 +470,8 @@ class AdaptiveThermostat(
             integral_decay_multiplier=decay_rate,
             integral_exp_decay_tau=exp_decay_tau,
             heating_type=self._heating_type,
+            heater_thermal_time_constant=config.heater_thermal_time_constant,
+            temperature_unit=self._unit,
         )
         self._pid_controller.mode = "AUTO"
 

@@ -711,6 +711,7 @@ CONF_MIN_CYCLE_TIME_WARNING = "min_cycle_time_warning"
 CONF_MIN_CYCLE_TIME_CRITICAL = "min_cycle_time_critical"
 CONF_MAX_POWER_M2 = "max_power_m2"
 CONF_MAX_POWER_W = "max_power_w"  # Total heater power in watts (for process gain scaling)
+CONF_HEATER_THERMAL_TIME_CONSTANT = "heater_thermal_time_constant"  # seconds
 
 # Actuator wear tracking configuration
 CONF_HEATER_RATED_CYCLES = "heater_rated_cycles"  # Expected lifetime cycles for heater actuator
