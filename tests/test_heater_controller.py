@@ -3156,3 +3156,86 @@ class TestEffectiveMinOpenTransportDelay:
             await Host().pwm_switch()
 
         assert controller.effective_min_open_time == 1320 + 240 + 480
+
+
+class TestPWMTransitionBookkeeping:
+    """A rejected or redundant command must not advance PWM time or debit duty credit."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("output,active,elapsed,credit", [
+        (60.0, False, 1.0, 0.0),
+        (60.0, True, 1.0, 0.0),
+        (100.0, False, 1.0, 0.0),
+        (0.0, True, 1.0, 0.0),
+        (10.0, False, 1.0, 300.0),
+        (100.0, True, 600.0, 0.0),
+        (0.0, False, 600.0, 0.0),
+    ])
+    async def test_no_transition_keeps_pwm_time(self, heater_controller, output, active, elapsed, credit):
+        import time
+
+        controller = heater_controller
+        controller._hass.states.is_state = MagicMock(return_value=active)
+        controller._async_send_and_verify = AsyncMock()
+        controller._duty_accumulator_seconds = credit
+        set_time_changed = MagicMock()
+        last_transition = time.monotonic() - elapsed
+
+        await controller.async_set_control_value(
+            control_output=output,
+            hvac_mode=MockHVACMode.HEAT,
+            get_cycle_start_time=lambda: last_transition,
+            set_is_heating=MagicMock(),
+            set_last_heat_cycle_time=MagicMock(),
+            time_changed=time.monotonic() - 600.0,
+            set_time_changed=set_time_changed,
+            force_on=False,
+            force_off=False,
+            set_force_on=MagicMock(),
+            set_force_off=MagicMock(),
+        )
+
+        controller._async_send_and_verify.assert_not_awaited()
+        set_time_changed.assert_not_called()
+        assert controller._duty_accumulator_seconds == credit
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("output,active,credit", [
+        (60.0, False, 0.0),
+        (60.0, True, 0.0),
+        (100.0, False, 0.0),
+        (0.0, True, 0.0),
+        (10.0, False, 300.0),
+        (10.0, True, 0.0),
+    ])
+    async def test_accepted_transition_uses_cycle_timestamp(self, heater_controller, output, active, credit):
+        import time
+
+        controller = heater_controller
+        controller._hass.states.is_state = MagicMock(return_value=active)
+        controller._async_send_and_verify = AsyncMock()
+        controller._duty_accumulator_seconds = credit
+        set_time_changed = MagicMock()
+        last_transition = time.monotonic() - 600.0
+
+        def record_transition(timestamp):
+            nonlocal last_transition
+            last_transition = timestamp
+
+        await controller.async_set_control_value(
+            control_output=output,
+            hvac_mode=MockHVACMode.HEAT,
+            get_cycle_start_time=lambda: last_transition,
+            set_is_heating=MagicMock(),
+            set_last_heat_cycle_time=record_transition,
+            time_changed=last_transition,
+            set_time_changed=set_time_changed,
+            force_on=False,
+            force_off=False,
+            set_force_on=MagicMock(),
+            set_force_off=MagicMock(),
+        )
+
+        controller._async_send_and_verify.assert_awaited_once()
+        set_time_changed.assert_called_once_with(last_transition)
+        assert controller._duty_accumulator_seconds == 0.0

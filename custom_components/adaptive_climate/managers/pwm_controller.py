@@ -263,12 +263,14 @@ class PWMController:
         if no_demand:
             self._duty_accumulator_seconds = 0.0
             self._last_accumulator_calc_time = None
-            await heater_controller.async_turn_off(
+            transitioned = await heater_controller.async_turn_off(
                 hvac_mode=hvac_mode,
                 get_cycle_start_time=get_cycle_start_time,
                 set_is_heating=set_is_heating,
                 set_last_heat_cycle_time=set_last_heat_cycle_time,
             )
+            if transitioned:
+                set_time_changed(get_cycle_start_time())
             set_force_on(False)
             set_force_off(False)
             return
@@ -299,12 +301,14 @@ class PWMController:
                 # Reset accumulator to prevent immediate re-firing after turn-off
                 self._duty_accumulator_seconds = 0.0
                 self._last_accumulator_calc_time = None
-                await heater_controller.async_turn_off(
+                transitioned = await heater_controller.async_turn_off(
                     hvac_mode=hvac_mode,
                     get_cycle_start_time=get_cycle_start_time,
                     set_is_heating=set_is_heating,
                     set_last_heat_cycle_time=set_last_heat_cycle_time,
                 )
+                if transitioned:
+                    set_time_changed(get_cycle_start_time())
                 set_force_on(False)
                 set_force_off(False)
                 return
@@ -365,19 +369,16 @@ class PWMController:
                 # Set demand state before turning on
                 heater_controller._has_demand = True
 
-                # Fire minimum pulse
-                await heater_controller.async_turn_on(
+                # Only debit duty credit after a minimum pulse is accepted.
+                transitioned = await heater_controller.async_turn_on(
                     hvac_mode=hvac_mode,
                     get_cycle_start_time=get_cycle_start_time,
                     set_is_heating=set_is_heating,
                     set_last_heat_cycle_time=set_last_heat_cycle_time,
                 )
-
-                # Update time tracking
-                set_time_changed(time.monotonic())
-
-                # Subtract minimum pulse duration from accumulator
-                self._duty_accumulator_seconds -= self._min_open_time
+                if transitioned:
+                    set_time_changed(get_cycle_start_time())
+                    self._duty_accumulator_seconds -= self._min_open_time
 
                 set_force_on(False)
                 set_force_off(False)
@@ -436,13 +437,14 @@ class PWMController:
         if is_device_active:
             if time_to_close <= time_passed or force_off:
                 _LOGGER.info("%s: ON time passed. Request turning OFF %s", thermostat_entity_id, ", ".join(entities))
-                await heater_controller.async_turn_off(
+                transitioned = await heater_controller.async_turn_off(
                     hvac_mode=hvac_mode,
                     get_cycle_start_time=get_cycle_start_time,
                     set_is_heating=set_is_heating,
                     set_last_heat_cycle_time=set_last_heat_cycle_time,
                 )
-                set_time_changed(time.monotonic())
+                if transitioned:
+                    set_time_changed(get_cycle_start_time())
             else:
                 _LOGGER.info(
                     "%s: Time until %s turns OFF: %s sec",
@@ -459,13 +461,14 @@ class PWMController:
         else:
             if time_off <= time_passed or force_on:
                 _LOGGER.info("%s: OFF time passed. Request turning ON %s", thermostat_entity_id, ", ".join(entities))
-                await heater_controller.async_turn_on(
+                transitioned = await heater_controller.async_turn_on(
                     hvac_mode=hvac_mode,
                     get_cycle_start_time=get_cycle_start_time,
                     set_is_heating=set_is_heating,
                     set_last_heat_cycle_time=set_last_heat_cycle_time,
                 )
-                set_time_changed(time.monotonic())
+                if transitioned:
+                    set_time_changed(get_cycle_start_time())
             else:
                 _LOGGER.info(
                     "%s: Time until %s turns ON: %s sec",
