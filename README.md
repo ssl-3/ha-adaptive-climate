@@ -456,6 +456,17 @@ Monitor `learning_status` attribute:
 
 [Full troubleshooting guide →](https://github.com/afewyards/ha-adaptive-climate/wiki/Troubleshooting)
 
+## License and attribution
+
+This fork is distributed under the [MIT License](LICENSE). The original copyright notices are retained:
+
+```text
+Copyright (c) ScratMan (https://github.com/ScratMan/HASmartThermostat)
+Copyright (c) 2026 Thierry Michel Philippe Kleist
+```
+
+The complete copyright and permission notices, including the warranty disclaimer, are preserved verbatim in [LICENSE](LICENSE) and in [the integration directory](custom_components/adaptive_climate/LICENSE) for distribution with the Home Assistant integration.
+
 ## Credits
 
 This integration is a fork of [HASmartThermostat](https://github.com/ScratMan/HASmartThermostat) by ScratMan, with extensive enhancements for adaptive learning and multi-zone coordination.
