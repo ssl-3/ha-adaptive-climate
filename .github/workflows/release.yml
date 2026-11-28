@@ -1,25 +1,41 @@
 name: Release
 
 on:
-  push:
+  workflow_run:
+    workflows: [Tests]
     branches: [main]
+    types: [completed]
 
 jobs:
   release:
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository }}
     runs-on: ubuntu-latest
     concurrency: release
     permissions:
-      id-token: write
       contents: write
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
-
-      - name: Python Semantic Release
-        id: release
-        uses: python-semantic-release/python-semantic-release@v9
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested manifest version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if [ "$(git rev-parse origin/main)" != "$TESTED_SHA" ]; then
+            echo "A newer main commit exists; skipping obsolete build."
+            exit 0
+          fi
+          version="$(python3 -c 'import json; print(json.load(open("custom_components/adaptive_climate/manifest.json"))["version"])')"
+          tag="v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+          if git rev-parse --verify "refs/tags/$tag^{commit}" >/dev/null 2>&1; then
+            test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$TESTED_SHA"
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$TESTED_SHA" --title "Adaptive Climate $version" --notes "Tested fork build from commit $TESTED_SHA."

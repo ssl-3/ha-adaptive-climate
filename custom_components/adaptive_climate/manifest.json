@@ -1,12 +1,19 @@
 {
   "domain": "adaptive_climate",
   "name": "Adaptive Climate",
-  "after_dependencies": ["frontend", "http"],
-  "codeowners": ["@afewyards"],
-  "dependencies": ["history"],
+  "after_dependencies": [
+    "frontend",
+    "http"
+  ],
+  "codeowners": [
+    "@afewyards"
+  ],
+  "dependencies": [
+    "history"
+  ],
   "documentation": "https://github.com/afewyards/ha-adaptive-climate",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/afewyards/ha-adaptive-climate/issues",
   "requirements": [],
-  "version": "0.1.0"
+  "version": "0.71.3"
 }
