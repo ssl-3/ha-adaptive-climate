@@ -1989,7 +1989,7 @@ class TestDutyAccumulatorPulse:
         controller._hass.services.async_call = mock_async_call
         controller._hass.states.is_state = MagicMock(return_value=False)
 
-        get_cycle_start_time = MagicMock(return_value=0.0)
+        get_cycle_start_time = MagicMock(return_value=time.monotonic() - 600.0)
         set_is_heating = MagicMock()
         set_last_heat_cycle_time = MagicMock()
         set_time_changed = MagicMock()
@@ -2032,7 +2032,7 @@ class TestDutyAccumulatorPulse:
         controller._hass.services.async_call = mock_async_call
         controller._hass.states.is_state = MagicMock(return_value=False)
 
-        get_cycle_start_time = MagicMock(return_value=0.0)
+        get_cycle_start_time = MagicMock(return_value=time.monotonic() - 600.0)
         set_is_heating = MagicMock()
         set_last_heat_cycle_time = MagicMock()
         set_time_changed = MagicMock()
@@ -2074,7 +2074,7 @@ class TestDutyAccumulatorPulse:
         controller._hass.services.async_call = mock_async_call
         controller._hass.states.is_state = MagicMock(return_value=False)
 
-        get_cycle_start_time = MagicMock(return_value=0.0)
+        get_cycle_start_time = MagicMock(return_value=time.monotonic() - 600.0)
         set_is_heating = MagicMock()
         set_last_heat_cycle_time = MagicMock()
         set_time_changed = MagicMock()
