@@ -1,7 +1,14 @@
-[![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg?style=for-the-badge)](https://github.com/custom-components/hacs)
-[![Tests](https://github.com/afewyards/ha-adaptive-climate/workflows/Tests/badge.svg)](https://github.com/afewyards/ha-adaptive-climate/actions/workflows/tests.yml)
+> [!CAUTION]
+> **EXPERIMENTAL FORK — NOT FOR PRODUCTION USE**
+>
+> This repository (`ssl-3/ha-adaptive-climate`) is an independently maintained development and hardware-testing fork of [Adaptive Climate by afewyards](https://github.com/afewyards/ha-adaptive-climate). It is not affiliated with, endorsed by, or supported by the original author. The original author is not responsible for any changes, releases, or problems specific to this fork.
+>
+> This fork exists for experimental thermostat control and PWM scheduler development. Builds can contain regressions and are not intended for production installations or unattended use. Passing automated tests does not establish suitability for production.
+>
+> Do not direct fork-specific bug reports or support requests to the upstream author. For the original project, use the [upstream repository](https://github.com/afewyards/ha-adaptive-climate).
 
-<a href="https://www.buymeacoffee.com/afewyards" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/default-orange.png" alt="Buy Me A Coffee" height="41" width="174"></a>
+[![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg?style=for-the-badge)](https://github.com/custom-components/hacs)
+[![Tests](https://github.com/ssl-3/ha-adaptive-climate/workflows/Tests/badge.svg)](https://github.com/ssl-3/ha-adaptive-climate/actions/workflows/tests.yml)
 
 ```
  █████╗ ██████╗  █████╗ ██████╗ ████████╗██╗██╗   ██╗███████╗
@@ -18,13 +25,12 @@
  ╚═════╝╚══════╝╚═╝╚═╝     ╚═╝╚═╝  ╚═╝   ╚═╝   ╚══════╝
 ```
 
-# Adaptive Climate
+# Adaptive Climate — Experimental Fork
 ## Smart PID Climate Control with Adaptive Learning for Home Assistant
 
-An advanced climate integration featuring PID control with automatic tuning, adaptive learning, multi-zone coordination, and energy optimization. Fork of [HASmartThermostat](https://github.com/ScratMan/HASmartThermostat) with extensive enhancements.
+The upstream Adaptive Climate project provides PID control with automatic tuning, adaptive learning, multi-zone coordination, and energy optimization. Upstream originated as a fork of [HASmartThermostat](https://github.com/ScratMan/HASmartThermostat). The documentation below is inherited from upstream and does not necessarily describe this fork's experimental behavior.
 
-> **Note: This project is currently in active testing and development.**
-> While the core functionality is operational, adaptive learning features and multi-zone coordination are being refined based on real-world usage. Please report any issues or unexpected behavior via [GitHub Issues](https://github.com/afewyards/ha-adaptive-climate/issues).
+> Changes in this fork are independently developed and tested. Upstream documentation is provided for reference only.
 
 ### Key Features
 
@@ -37,9 +43,9 @@ An advanced climate integration featuring PID control with automatic tuning, ada
 - **Actuator Wear Tracking** - Cycle counting with predictive maintenance alerts
 - **Comprehensive Monitoring** - Performance sensors, comfort scores, energy tracking, and automated reports
 
-## 📚 Full Documentation
+## 📚 Upstream Documentation
 
-**[Visit the Wiki](https://github.com/afewyards/ha-adaptive-climate/wiki)** for comprehensive documentation including:
+**[Visit the upstream Wiki](https://github.com/afewyards/ha-adaptive-climate/wiki)** for comprehensive documentation including:
 
 - [Installation & Setup](https://github.com/afewyards/ha-adaptive-climate/wiki/Installation-&-Setup) - Detailed installation guide and first-time configuration
 - [Configuration Reference](https://github.com/afewyards/ha-adaptive-climate/wiki/Configuration-Reference) - Complete parameter reference
@@ -50,11 +56,13 @@ An advanced climate integration featuring PID control with automatic tuning, ada
 - [Humidity Detection](https://github.com/afewyards/ha-adaptive-climate/wiki/Humidity-Detection) - Bathroom steam detection
 - [Troubleshooting](https://github.com/afewyards/ha-adaptive-climate/wiki/Troubleshooting) - Diagnostic checklist and common issues
 
-## Installation
+## Experimental Installation
 
-### Install using HACS (Recommended)
+The following instructions are for development and testing only. This fork shares the upstream `adaptive_climate` integration domain; do not install both repositories simultaneously.
+
+### Install using HACS
 1. Go to HACS → Integrations → Three dots menu → Custom repositories
-2. Add `https://github.com/afewyards/ha-adaptive-climate` as Integration
+2. Add `https://github.com/ssl-3/ha-adaptive-climate` as Integration
 3. Click Install on the Adaptive Climate card
 4. Restart Home Assistant
 
