@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from homeassistant.exceptions import HomeAssistantError
 
 from ..adaptive.physics import calculate_thermal_time_constant, calculate_initial_pid
+from ..adaptive.commissioning import commissioning_kp
 from ..protocols import PIDTuningManagerState
 from .. import const
 from ..const import VALIDATION_CYCLE_COUNT, PIDChangeReason
@@ -40,12 +41,15 @@ def calculate_physics_gains(state: PIDTuningManagerState) -> tuple[float, float,
         area_m2=area_m2,
         heating_type=state.heating_type,
     )
-    kp, ki, kd = calculate_initial_pid(
+    _, ki, kd = calculate_initial_pid(
         tau,
         state.heating_type,
         area_m2=area_m2,
         max_power_w=state._max_power_w,
         supply_temperature=state._supply_temperature,
+    )
+    kp = commissioning_kp(
+        state.heating_type, area_m2, state._max_power_w, temperature_unit=getattr(state, "temperature_unit", "°C")
     )
     return tau, kp, ki, kd
 

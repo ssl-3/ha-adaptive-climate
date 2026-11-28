@@ -148,6 +148,6 @@ class AdaptiveThermostatConfig:
     night_setback_config: dict | None = None
 
     # ── Setpoint boost ────────────────────────────────────────────────────────
-    setpoint_boost: bool = True
+    setpoint_boost: bool = False
     setpoint_boost_factor: float | None = None
     setpoint_debounce: float = DEFAULT_SETPOINT_DEBOUNCE

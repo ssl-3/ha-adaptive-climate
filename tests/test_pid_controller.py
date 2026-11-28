@@ -33,8 +33,9 @@ class TestPIDController:
         # Check error is correct
         assert pid.error == 2.0
 
-        # Check proportional term (P-on-M: 0 on first call since no previous measurement)
-        assert pid.proportional == 0.0
+        # P-on-error responds immediately to the 2-degree error.
+        assert pid.proportional == 20.0
+        assert output == 20.0
 
     def test_pid_output_limits(self):
         """Test PID output respects min/max limits."""
@@ -62,13 +63,13 @@ class TestPIDController:
         2. Allows integration when error opposes saturation (wind-down)
         """
         # Create PID with low Kp so integral must build up to saturate
-        pid = PID(kp=2, ki=10, kd=0, out_min=0, out_max=100)
+        pid = PID(kp=0, ki=10, kd=0, out_min=0, out_max=100)
 
         # First call establishes baseline
         pid.calc(input_val=10.0, set_point=20.0, input_time=0.0, last_input_time=None)
 
         # Build up integral over time to saturate output at 100%
-        # With P-on-M and constant input, P=0, so output = integral only
+        # Kp=0 isolates integral anti-windup from proportional saturation.
         # error = 10, Ki = 10, dt = 100s = 100/3600 hours
         # Each iteration adds approximately 2.778 to integral
         # Need ~37 iterations to reach 100%
@@ -99,7 +100,7 @@ class TestPIDController:
         output3, _ = pid.calc(input_val=22.0, set_point=20.0, input_time=4100.0, last_input_time=4000.0)
 
         # Output may drop below 100% as integral winds down and P term responds to measurement change
-        # With P-on-M: P = -2 * (22 - 10) = -24, and integral decreases
+        # With Kp=0, the integral decreases independently of P.
         assert output3 < 100.0
 
         # Integral should decrease when error opposes saturation
@@ -303,7 +304,8 @@ class TestPIDController:
         assert pid._input_time is not None
         assert pid._last_input is not None
 
-        # Switch to OFF mode
+        # Record output before switching OFF for bumpless transfer.
+        previous_output = pid._output
         pid.mode = "OFF"
 
         # Samples should still exist (OFF mode doesn't clear)
@@ -322,12 +324,15 @@ class TestPIDController:
         assert pid._last_input_time is None
 
         # First calculation after mode switch should work correctly
-        # With P-on-M, first call has P=0 since there's no previous measurement
+        # P is available immediately even when sample history was cleared.
         output1, changed1 = pid.calc(input_val=21.0, set_point=22.0, input_time=200.0)
         assert changed1 is True
-        assert output1 == 0  # P=0 on first call with P-on-M (no previous measurement)
+        assert pid.proportional == pytest.approx(10.0)
+        assert pid.derivative == pytest.approx(0.0)
+        assert pid.integral == pytest.approx(5.0)
+        assert output1 == pytest.approx(previous_output)
 
-        # Second call should have P term responding to measurement change
+        # Second call at the same error retains P and accumulates I.
         output2, changed2 = pid.calc(input_val=21.0, set_point=22.0, input_time=210.0, last_input_time=200.0)
         assert changed2 is True
         # Integral should start accumulating with positive error
@@ -416,9 +421,9 @@ class TestPIDIntegralDimensionalFix:
         pid = PID(kp=0.3, ki=1.2, kd=2.5, out_min=0, out_max=100)
 
         # First calculation establishes baseline
-        # With P-on-M, first call has P=0 (no previous measurement)
+        # P is independent of the integral's initial time reference.
         output1, _ = pid.calc(input_val=19.0, set_point=20.0, input_time=0.0, last_input_time=None)
-        assert output1 == 0  # P=0 on first call with P-on-M
+        assert output1 == pytest.approx(0.3)
         assert pid.integral == 0.0  # First call initializes to 0
 
         # Second calculation with dt >= 10s to meet MIN_DT_FOR_DERIVATIVE threshold
@@ -435,8 +440,8 @@ class TestPIDIntegralDimensionalFix:
         # Total integral = small_integral + 1.2 ≈ 1.2%
         assert abs(pid.integral - 1.2) < 0.01, f"Expected integral ~1.2, got {pid.integral}"
 
-        # With P-on-M and constant input, P=0 (no measurement change)
-        assert pid.proportional == 0.0
+        # P remains nonzero at persistent error.
+        assert pid.proportional == pytest.approx(0.3)
 
     def test_derivative_calculation_hourly_units(self):
         """Test that derivative calculates correctly with hourly rate units.
@@ -468,9 +473,9 @@ class TestPIDIntegralDimensionalFix:
         pid = PID(kp=0.3, ki=1.2, kd=0.8, out_min=0, out_max=100)
 
         # Start 3°C below setpoint (cold floor)
-        # With P-on-M, first call has P=0 (no previous measurement)
+        # P is immediately available.
         pid.calc(input_val=18.0, set_point=21.0, input_time=0.0, last_input_time=None)
-        assert pid.proportional == 0.0  # P=0 on first call with P-on-M
+        assert pid.proportional == pytest.approx(0.9)
 
         # After 30 minutes (1800 seconds), temp rises to 18.5°C slowly
         # Error = 2.5°C, dt = 0.5 hours, rate of change = 1°C/hour
@@ -1249,9 +1254,8 @@ class TestPIDDerivativeTimingProtection:
         assert pid.integral == integral_before
         assert pid.derivative == derivative_before
 
-        # P-on-M: P should reflect measurement change (20.5 - 20.1 = 0.4)
-        # P = -Kp * input_diff = -10 * 0.4 = -4.0
-        assert pid.proportional == pytest.approx(-4.0)
+        # P = Kp * error = 10 * (22.0 - 20.5) = 15.0
+        assert pid.proportional == pytest.approx(15.0)
 
 
 class TestPIDAntiWindupWindDown:
@@ -1260,13 +1264,13 @@ class TestPIDAntiWindupWindDown:
     def test_antiwindup_allows_winddown_from_high_saturation(self):
         """Test integral can wind down when saturated high but error negative."""
         # Create PID with low Kp (2) so integral must build up to reach saturation
-        pid = PID(kp=2, ki=10, kd=0, out_min=-50, out_max=100)
+        pid = PID(kp=0, ki=10, kd=0, out_min=-50, out_max=100)
 
         # First call: establish baseline
         pid.calc(input_val=10.0, set_point=20.0, input_time=0.0, last_input_time=None)
 
         # Build up integral over time to saturate output
-        # With P-on-M and constant input, P=0, so output = integral only
+        # Kp=0 isolates integral anti-windup from proportional saturation.
         # error = 10.0, Ki = 10, dt = 100s = 100/3600 hours
         # Each iteration: delta_I = 10 * 10 * (100/3600) ≈ 2.778
         # Need ~37 iterations to build I to 100%
@@ -1297,13 +1301,13 @@ class TestPIDAntiWindupWindDown:
     def test_antiwindup_allows_winddown_from_low_saturation(self):
         """Test integral can wind down when saturated low but error positive."""
         # Create PID for cooling scenario
-        pid = PID(kp=2, ki=10, kd=0, out_min=-50, out_max=100)
+        pid = PID(kp=0, ki=10, kd=0, out_min=-50, out_max=100)
 
         # Establish baseline
         pid.calc(input_val=30.0, set_point=20.0, input_time=0.0, last_input_time=None)
 
         # Build up negative integral to saturate output low
-        # With P-on-M and constant input, P=0, so output = integral only
+        # Kp=0 isolates integral anti-windup from proportional saturation.
         # error = 20.0 - 30.0 = -10.0
         # Need I to build down to -50 for saturation at -50%
         # Each iteration: delta_I = 10 * (-10) * (100/3600) ≈ -2.778
@@ -1432,7 +1436,7 @@ class TestPIDFeedforward:
 
     def test_pid_output_includes_feedforward(self):
         """Test output = P + I + D + E - F (feedforward subtracts from output)."""
-        pid = PID(kp=10, ki=1.0, kd=0, ke=0, out_min=0, out_max=100)
+        pid = PID(kp=0, ki=1.0, kd=0, ke=0, out_min=0, out_max=100)
 
         # First call to establish baseline
         pid.calc(input_val=20.0, set_point=22.0, input_time=0.0, last_input_time=None)
@@ -1441,7 +1445,7 @@ class TestPIDFeedforward:
         output_no_ff, _ = pid.calc(input_val=20.0, set_point=22.0, input_time=60.0, last_input_time=0.0)
         # Output is based on P + I + D + E (no feedforward yet)
         # error = 2.0, Ki = 1.0, dt = 60s = 60/3600 hours
-        # P = 0 (P-on-M, no measurement change)
+        # P = 0 (Kp=0 isolates feedforward)
         # I = 1.0 * 2.0 * (60/3600) = 0.0333...
         # D = 0 (no change)
         # E = 0 (no ext_temp)
@@ -1460,7 +1464,7 @@ class TestPIDFeedforward:
         assert output_with_ff == 0.0
 
         # Test with larger integral to see feedforward effect
-        pid2 = PID(kp=10, ki=50.0, kd=0, ke=0, out_min=0, out_max=100)
+        pid2 = PID(kp=0, ki=50.0, kd=0, ke=0, out_min=0, out_max=100)
 
         # Build up integral
         pid2.calc(input_val=18.0, set_point=20.0, input_time=0.0, last_input_time=None)
@@ -1482,7 +1486,7 @@ class TestPIDFeedforward:
 
     def test_pid_antiwindup_accounts_for_feedforward(self):
         """Test integral clamping: I_max = out_max - E - F."""
-        pid = PID(kp=10, ki=100.0, kd=0, ke=0.005, out_min=0, out_max=100)
+        pid = PID(kp=0, ki=100.0, kd=0, ke=0.005, out_min=0, out_max=100)
 
         # Initialize with outdoor temp - use same input as second call to get P=0
         pid.calc(input_val=15.0, set_point=20.0, input_time=0.0, last_input_time=None, ext_temp=5.0)
@@ -1500,7 +1504,7 @@ class TestPIDFeedforward:
         assert pid.integral == pytest.approx(74.925, abs=0.1)
 
         # Total output: P + I + D + E - F = 0 + 74.925 + 0 + 0.075 - 25 = 50
-        # P = 0 because input_val didn't change (P-on-M)
+        # P = 0 because Kp=0
         # Final clamp to [0, 100]
         assert pid._output == pytest.approx(50.0, abs=0.5)
 
