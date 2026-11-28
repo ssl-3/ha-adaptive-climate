@@ -458,8 +458,8 @@ class HeaterController:
         get_cycle_start_time: Callable[[], float],
         set_is_heating: Callable[[bool], None],
         set_last_heat_cycle_time: Callable[[float], None],
-    ) -> None:
-        """Turn heater toggleable device on."""
+    ) -> bool:
+        """Return True only when an ON command passes cycle protection and is sent."""
         entities = self.get_entities(hvac_mode)
         thermostat_entity_id = self._thermostat.entity_id
         is_device_active = self.is_active(hvac_mode)
@@ -472,7 +472,7 @@ class HeaterController:
                 self._bookkeeper.cycle_active = True
                 self._bookkeeper.reset_pid_clamp_state()
                 self._bookkeeper.emit_cycle_started(hvac_mode)
-            return
+            return False
         elif time.monotonic() - get_cycle_start_time() >= self._min_closed_time:
             _LOGGER.info("%s: Turning ON %s", thermostat_entity_id, ", ".join(entities))
             set_last_heat_cycle_time(time.monotonic())
@@ -502,13 +502,14 @@ class HeaterController:
                 thermostat_entity_id,
                 ", ".join(entities),
             )
-            return
+            return False
 
         await self._async_send_and_verify(hvac_mode, entities, SERVICE_TURN_ON)
 
         # Pipeline: record valve-open timestamp so committed heat starts rising
         if self._heat_pipeline is not None:
             self._heat_pipeline.valve_opened(time.monotonic())
+        return True
 
     async def async_turn_off(
         self,
@@ -517,8 +518,8 @@ class HeaterController:
         set_is_heating: Callable[[bool], None],
         set_last_heat_cycle_time: Callable[[float], None],
         force: bool = False,
-    ) -> None:
-        """Turn heater toggleable device off. Enforces min-on-time for compressor protection."""
+    ) -> bool:
+        """Return True only when an OFF command passes cycle protection and is sent."""
         if force:
             self._timers.cancel_all()
 
@@ -529,7 +530,7 @@ class HeaterController:
         if not is_device_active:
             # State refresh call — device already off
             _LOGGER.debug("%s: Refresh state OFF %s", thermostat_entity_id, ", ".join(entities))
-            return
+            return False
         elif time.monotonic() - get_cycle_start_time() >= self.effective_min_open_time or force:
             _LOGGER.info("%s: Turning OFF %s", thermostat_entity_id, ", ".join(entities))
             set_last_heat_cycle_time(time.monotonic())
@@ -558,9 +559,10 @@ class HeaterController:
                 elapsed,
                 self.effective_min_open_time,
             )
-            return
+            return False
 
         await self._async_send_and_verify(hvac_mode, entities, SERVICE_TURN_OFF)
+        return True
 
     async def _async_send_and_verify(
         self, hvac_mode: HVACMode, entities: list[str], service: str, attempt: int = 1
@@ -710,13 +712,14 @@ class HeaterController:
                         self._difference,
                         ", ".join(entities),
                     )
-                    set_time_changed(time.monotonic())
-                await self.async_turn_on(
+                transitioned = await self.async_turn_on(
                     hvac_mode=hvac_mode,
                     get_cycle_start_time=get_cycle_start_time,
                     set_is_heating=set_is_heating,
                     set_last_heat_cycle_time=set_last_heat_cycle_time,
                 )
+                if transitioned:
+                    set_time_changed(get_cycle_start_time())
             elif abs(control_output) > 0:
                 await self.async_pwm_switch(
                     control_output=control_output,
@@ -734,13 +737,14 @@ class HeaterController:
             else:
                 if device_is_active:
                     _LOGGER.info("%s: Output is 0. Request turning OFF %s", thermostat_entity_id, ", ".join(entities))
-                    set_time_changed(time.monotonic())
-                await self.async_turn_off(
+                transitioned = await self.async_turn_off(
                     hvac_mode=hvac_mode,
                     get_cycle_start_time=get_cycle_start_time,
                     set_is_heating=set_is_heating,
                     set_last_heat_cycle_time=set_last_heat_cycle_time,
                 )
+                if transitioned:
+                    set_time_changed(get_cycle_start_time())
         else:
             await self.async_set_valve_value(abs(control_output), hvac_mode)
 
