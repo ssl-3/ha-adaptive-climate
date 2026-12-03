@@ -572,19 +572,19 @@ class TestAutoApplyStepSize:
         assert learner.calculate_pid_adjustment(self.KP, self.KI, self.KD) is not None
 
     def test_auto_apply_clipped_to_drift_limit(self):
-        """Ki ×2 from the physics baseline is 100% drift (max 50%): auto-apply does Ki ×1.5."""
+        """A proposed Ki ×4 is clipped to the shared ×3 upper bound."""
         learner = self._learner()
         learner.set_physics_baseline(self.KP, self.KI, self.KD)
 
-        result = learner.calculate_pid_adjustment(self.KP, self.KI, self.KD, check_auto_apply=True)
+        result = learner.calculate_pid_adjustment(self.KP, self.KI * 2, self.KD, check_auto_apply=True)
 
-        assert result == {"kp": self.KP, "ki": pytest.approx(self.KI * 1.5), "kd": self.KD}
+        assert result == {"kp": self.KP, "ki": pytest.approx(self.KI * 3), "kd": self.KD}
 
     def test_auto_apply_skipped_when_already_at_drift_limit(self):
         learner = self._learner()
         learner.set_physics_baseline(self.KP, self.KI, self.KD)
 
-        assert learner.calculate_pid_adjustment(self.KP, self.KI * 1.5, self.KD, check_auto_apply=True) is None
+        assert learner.calculate_pid_adjustment(self.KP, self.KI * 3, self.KD, check_auto_apply=True) is None
         assert learner._last_skip_reason == "no_change"
 
     def test_manual_recommendation_not_clipped(self):
@@ -726,3 +726,19 @@ class TestSafetyNetFollowsLearningStatus:
         ClimateControlMixin._async_schedule_milestone_check(thermostat)
 
         thermostat._pid_controller.set_auto_apply_count.assert_called_once_with(0)
+
+
+@pytest.mark.parametrize("ki_ratio,allowed", [(0.49, False), (0.5, True), (1.5625, True), (3.0, True), (3.01, False)])
+def test_shared_ki_envelope(ki_ratio, allowed):
+    learner = AdaptiveLearner(heating_type="radiator")
+    learner.set_physics_baseline(20.0, 4.0, 1.0)
+    assert (learner.check_auto_apply_limits(20.0, 4.0 * ki_ratio, 1.0) is None) == allowed
+
+
+def test_gain_envelope_preserves_p_and_d_limits():
+    learner = AdaptiveLearner(heating_type="radiator")
+    learner.set_physics_baseline(20.0, 4.0, 1.0)
+    assert learner._validation.clip_to_drift_limit(40.0, 16.0, 0.1) == (30.0, 12.0, 0.5)
+    assert learner.check_auto_apply_limits(31.0, 6.25, 1.0) is not None
+    assert learner.check_auto_apply_limits(20.0, 6.25, 1.51) is not None
+    assert learner.check_auto_apply_limits(20.0, 6.25, 1.0) is None

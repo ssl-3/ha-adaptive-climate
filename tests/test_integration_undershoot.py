@@ -110,8 +110,8 @@ class TestUndershootDetectionIntegration:
         assert detector.time_below_target > 0.0
         assert detector.thermal_debt > 0.0
 
-    def test_ki_adjustment_scales_integral(self, mock_thermostat, adaptive_learner, pid_controller):
-        """Test that Ki adjustment properly scales integral to prevent output spike."""
+    def test_ki_adjustment_preserves_integral(self, mock_thermostat, adaptive_learner, pid_controller):
+        """Ki changes the future accumulation rate, not existing output bias."""
         # Set up conditions for Ki adjustment
         detector = adaptive_learner.undershoot_detector
 
@@ -133,14 +133,16 @@ class TestUndershootDetectionIntegration:
         assert new_ki is not None
         assert new_ki > old_ki
 
-        # Simulate what climate_control.py does
-        scale_factor = old_ki / new_ki
-        pid_controller.scale_integral(scale_factor)
-        pid_controller.ki = new_ki
+        # Use the same gain manager path as climate_control.py.
+        from custom_components.adaptive_climate.const import PIDChangeReason, PIDGains
+        from custom_components.adaptive_climate.managers.pid_gains_manager import PIDGainsManager
 
-        # Verify integral was scaled to maintain same output contribution
-        expected_integral = old_integral * scale_factor
-        assert abs(pid_controller.integral - expected_integral) < 0.01
+        gains_manager = PIDGainsManager(
+            pid_controller=pid_controller,
+            initial_heating_gains=PIDGains(kp=100.0, ki=old_ki, kd=5.0),
+        )
+        gains_manager.set_gains(PIDChangeReason.UNDERSHOOT_BOOST, ki=new_ki)
+        assert pid_controller.integral == pytest.approx(old_integral)
 
         # Verify Ki was updated
         assert pid_controller.ki == new_ki

@@ -211,23 +211,10 @@ class ClimateControlMixin:
                             )
 
                             if new_ki is not None:
-                                # Scale integral to prevent output spike
+                                # Integral is stored in output units, not integrated
+                                # error. Changing Ki changes only future increments.
+                                # Preserve the existing integral contribution.
                                 old_ki = self._pid_controller.ki
-                                if old_ki > 0:
-                                    scale_factor = old_ki / new_ki
-                                    if self._gains_manager is not None:
-                                        self._gains_manager.scale_integral(
-                                            scale_factor, PIDChangeReason.UNDERSHOOT_BOOST
-                                        )
-                                    else:
-                                        self._pid_controller.scale_integral(scale_factor)
-                                    _LOGGER.info(
-                                        "%s: Scaled integral by %.3f to prevent output spike (Ki: %.5f -> %.5f)",
-                                        self.entity_id,
-                                        scale_factor,
-                                        old_ki,
-                                        new_ki,
-                                    )
 
                                 # Update Ki via PIDGainsManager with comprehensive metrics
                                 undershoot_amount = effective_target - self._current_temp
