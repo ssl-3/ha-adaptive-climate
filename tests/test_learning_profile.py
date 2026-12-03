@@ -24,8 +24,8 @@ from custom_components.adaptive_climate.managers.learning_profile import (
 from custom_components.adaptive_climate.managers.pid_tuning import calculate_physics_gains
 
 
-def c(overshoot=None, settling_time=None, **kwargs):
-    return CycleMetrics(overshoot=overshoot, settling_time=settling_time, **kwargs)
+def c(overshoot=None, settling_time=None, undershoot=0.0, starting_delta=0, **kwargs):
+    return CycleMetrics(overshoot=overshoot, settling_time=settling_time, undershoot=undershoot, starting_delta=starting_delta, **kwargs)
 
 
 def make_learner(cycles=(), rate=None, heating_type="radiator", confidence=0.0):
@@ -51,6 +51,7 @@ def test_full_profile():
         "area_m2": 18.0,
         "heating_rate": 0.91,
         "overshoot": 0.2,
+    "undershoot": 0.0,
         "overshoot_limit": th["overshoot_max"],
         "undershoot_limit": th["undershoot_max"],
         "settling_time": 30.0,
@@ -69,7 +70,7 @@ def test_no_cycles_omits_measured_keys():
 
 
 def test_none_metrics_are_skipped():
-    p = profile(make_learner(cycles=[c(None, None), c(0.4, None)]))
+    p = profile(make_learner(cycles=[c(None, None, undershoot=None), c(0.4, None, undershoot=None)]))
     assert p["overshoot"] == 0.4 and "settling_time" not in p and "undershoot" not in p
 
 
@@ -112,10 +113,9 @@ def test_recent_keeps_last_20_and_omits_fails_when_all_good():
     assert p["recent"] == "g" * 20 and "recent_fails" not in p
 
 
-def test_recent_judges_recovery_with_todays_confidence():
-    # Radiator recovery starts at 0.3° while collecting and 0.5° once stable; recovery skips rise_time
+def test_slow_recovery_is_poor_at_any_confidence():
     cycles = [c(0.1, 20, rise_time=90, starting_delta=0.4)]
-    assert profile(make_learner(cycles=cycles, confidence=0.0))["recent"] == "g"
+    assert profile(make_learner(cycles=cycles, confidence=0.0))["recent"] == "p"
     stable = profile(make_learner(cycles=cycles, confidence=0.5))
     assert stable["recent"] == "p" and stable["recent_fails"] == {"rise_time": 1}
 
@@ -151,13 +151,11 @@ def test_cycle_failures_matches_confidence_update():
         assert (learner.get_convergence_confidence() > before) == (not failed)
 
 
-def test_ki_boost_capped_only_at_the_raw_cap():
+def test_ki_boost_status_uses_the_absolute_limit():
     learner = make_learner()
-    for multiplier in (1.0, 1.728, 2.996):
-        learner.undershoot_detector.cumulative_ki_multiplier = multiplier
-        assert not {"ki_boost", "ki_boost_capped"} & profile(learner).keys()
-    learner.undershoot_detector.cumulative_ki_multiplier = 3.0
-    assert profile(learner)["ki_boost_capped"] is True
+    learner.undershoot_detector.cumulative_ki_multiplier = 5.0
+    assert "ki_boost_capped" not in build_learning_diagnosis(thermostat(_ki=15.0), learner)
+    assert build_learning_diagnosis(thermostat(_ki=1000.0), learner)["ki_boost_capped"] is True
 
 
 def tuned_learner(cycles=10):
@@ -229,7 +227,7 @@ def test_tune_blocked(reason):
         gains = {"_kp": 5.0, "_ki": 0.05, "_kd": 50.0}
     else:
         learner._last_seasonal_shift = dt_util.utcnow()
-    assert tune(learner, **gains) == {"state": "blocked", "reason": reason}
+    assert tune(learner, **gains) == {"state": "ready"}
 
 
 def test_tune_does_not_warn_on_malformed_history(caplog):
@@ -238,7 +236,7 @@ def test_tune_does_not_warn_on_malformed_history(caplog):
     learner.set_pid_gains_manager(SimpleNamespace(get_history=lambda mode: history))
     with caplog.at_level(logging.DEBUG):
         assert tune(learner) == {"state": "ready"}
-    assert [r.levelno for r in caplog.records if "malformed" in r.message] == [logging.DEBUG]
+    assert [r.levelno for r in caplog.records if "malformed" in r.message] == []
 
 
 def test_tune_agrees_with_the_auto_apply_decision():

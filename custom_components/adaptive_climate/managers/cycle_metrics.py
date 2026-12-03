@@ -471,8 +471,13 @@ class CycleMetricsRecorder:
         # Overshoot: use filtered history to exclude dead time
         filtered_history = self._get_temperature_history_excluding_dead_time(temperature_history)
         heating = (self._cycle_mode or self._get_hvac_mode()) == "heat"
+        # Mirror cooling temperatures so peak and approach metrics track the
+        # controlled direction in both modes.
+        trend = temperature_history if heating else [(ts, -temp) for ts, temp in temperature_history]
+        trend_target = target_temp if heating else -target_temp
+        trend_start = start_temp if heating else -start_temp
         overshoot = calculate_overshoot(
-            filtered_history if filtered_history else temperature_history,
+            filtered_history or temperature_history,
             target_temp,
             transport_delay_seconds=transport_delay_seconds,
             start_temp=start_temp if heating else None,
@@ -481,16 +486,20 @@ class CycleMetricsRecorder:
         )
         # Measured from the cycle's peak, not a settling window: the last valve close can be
         # missing, stale or later than the last sample, which put the cold start back in.
-        undershoot = calculate_undershoot(temperature_history, target_temp)
+        undershoot = calculate_undershoot(trend, trend_target)
         settling_time = calculate_settling_time(temperature_history, target_temp, reference_time=self._device_off_time)
         oscillations = count_oscillations(temperature_history, target_temp)
-        # Use cold_tolerance if available, else default (0.2) from calculate_rise_time
-        rise_time_kwargs = {
-            "skip_seconds": transport_delay_seconds,
-        }
-        if self._cold_tolerance is not None:
-            rise_time_kwargs["threshold"] = self._cold_tolerance
-        rise_time = calculate_rise_time(temperature_history, start_temp, target_temp, **rise_time_kwargs)
+        # Time the occupant actually waits, including any delivery delay.
+        rise_time_kwargs = {"threshold": self._cold_tolerance} if self._cold_tolerance is not None else {}
+        rise_time = calculate_rise_time(trend, trend_start, trend_target, **rise_time_kwargs)
+        observed_rise_minutes = None
+        if len(temperature_history) > 1:
+            elapsed = temperature_history[-1][0] - (cycle_start_time or temperature_history[0][0])
+            observed_rise_minutes = max(0.0, elapsed.total_seconds() / 60)
+            # The measured approach and settling span can show zero overshoot even
+            # when the peak tracker never enters its overshoot phase.
+            if heating and overshoot is None and settling_time is not None:
+                overshoot = round(max(0.0, max(temp - trend_target for _, temp in trend)), 6)
 
         # C05: heater_active_periods from real device on/off event timestamps.
         # The previous approach used the median sample timestamp as a fake heating-end,
@@ -594,6 +603,7 @@ class CycleMetricsRecorder:
             settling_time=settling_time,
             oscillations=oscillations,
             rise_time=rise_time,
+            observed_rise_minutes=observed_rise_minutes,
             disturbances=disturbances,
             interruption_history=self._interruption_history.copy(),
             outdoor_temp_avg=outdoor_temp_avg,
@@ -642,13 +652,13 @@ class CycleMetricsRecorder:
         disturbance_str = f", disturbances={disturbances}" if disturbances else ""
         clamped_str = f", was_clamped={self._was_clamped}"
         self._logger.info(
-            "Cycle completed - overshoot=%.2f°C, undershoot=%.2f°C, "
-            "settling_time=%.1f min, oscillations=%d, rise_time=%.1f min%s%s",
-            overshoot or 0.0,
-            undershoot or 0.0,
-            settling_time or 0.0,
+            "Cycle completed: overshoot=%s, undershoot=%s, "
+            "settling_time=%s min, oscillations=%d, rise_time=%s min%s%s",
+            overshoot,
+            undershoot,
+            settling_time,
             oscillations,
-            rise_time or 0.0,
+            rise_time,
             disturbance_str,
             clamped_str,
         )

@@ -11,8 +11,9 @@ from collections import deque
 from datetime import datetime
 from enum import Enum
 import logging
+import math
 
-from ..const import OVERSHOOT_PEAK_END_FALL
+from ..const import HEATING_TYPE_CHARACTERISTICS, OVERSHOOT_PEAK_END_FALL, HeatingType
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -303,6 +304,7 @@ class CycleMetrics:
         starting_delta: float | None = None,
         heat_below: float | None = None,
         output_saturated: float | None = None,
+        observed_rise_minutes: float | None = None,
     ):
         """
         Initialize cycle metrics.
@@ -355,6 +357,7 @@ class CycleMetrics:
         self.starting_delta = starting_delta
         self.heat_below = heat_below
         self.output_saturated = output_saturated
+        self.observed_rise_minutes = observed_rise_minutes
 
     @property
     def is_disturbed(self) -> bool:
@@ -373,6 +376,40 @@ class CycleMetrics:
             True if interruptions were recorded, False otherwise
         """
         return len(self.interruption_history) > 0
+
+
+def recovery_needed(cycle: CycleMetrics, heating_type: HeatingType | str | None) -> bool | None:
+    """Whether a cycle started outside the approach band in the demand direction."""
+    if cycle.starting_delta is None or not math.isfinite(cycle.starting_delta):
+        return None
+    characteristics = HEATING_TYPE_CHARACTERISTICS.get(heating_type, HEATING_TYPE_CHARACTERISTICS[HeatingType.RADIATOR])
+    if cycle.mode == "cooling":
+        return -cycle.starting_delta > characteristics["hot_tolerance"]
+    return cycle.starting_delta > characteristics["cold_tolerance"]
+
+
+def cycle_performance_issues(cycle: CycleMetrics, thresholds: dict, heating_type: HeatingType | str | None) -> list[str]:
+    """Distinguish unobserved measurements from comfort failures."""
+    issues = []
+    for label, value, limit in (
+        ("overshoot", cycle.overshoot, thresholds["overshoot_max"]),
+        ("undershoot", cycle.undershoot, thresholds["undershoot_max"]),
+        ("settling", cycle.settling_time, thresholds["settling_time_max"]),
+        ("oscillation", cycle.oscillations, thresholds["oscillations_max"]),
+    ):
+        if value is None or not math.isfinite(value):
+            issues.append(f"missing_{label}")
+        elif value > limit:
+            issues.append(label)
+
+    if cycle.rise_time is not None and math.isfinite(cycle.rise_time):
+        if cycle.rise_time > thresholds["rise_time_max"]:
+            issues.append("rise_time")
+    elif recovery_needed(cycle, heating_type) is True:
+        issues.append("unfinished_recovery")
+    elif recovery_needed(cycle, heating_type) is None:
+        issues.append("missing_rise_time")
+    return issues
 
 
 def calculate_overshoot(

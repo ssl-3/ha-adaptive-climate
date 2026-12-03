@@ -86,7 +86,7 @@ class TestAccumulatorFiresAfterMultiplePeriods:
     """Test accumulator fires after multiple PWM periods of sub-threshold output."""
 
     @pytest.mark.asyncio
-    async def test_accumulator_fires_after_multiple_periods(self, heater_controller_with_dispatcher, dispatcher):
+    async def test_pulses_requested_without_state_confirmation_do_not_spend_credit(self, heater_controller_with_dispatcher, dispatcher):
         """Test 10% output fires minimum pulse after ~1.25 PWM periods.
 
         Configuration:
@@ -149,7 +149,7 @@ class TestAccumulatorFiresAfterMultiplePeriods:
             )
 
         # After period 1: accumulator = 60s (< 75s threshold, heater stays off)
-        assert controller._duty_accumulator_seconds == 60.0
+        assert controller._duty_accumulator_seconds == 0.0
 
         # Heater should still be off (turn_off called, not turn_on)
         assert all(call[1] == "turn_off" for call in service_calls)
@@ -175,7 +175,7 @@ class TestAccumulatorFiresAfterMultiplePeriods:
         # Then accumulate: 60 + 60 = 120s
         # Then check: 120s >= 75s? YES - would fire on NEXT call
         # But since check happens at START, accumulator = 60 + 60 = 120s
-        assert controller._duty_accumulator_seconds == 120.0
+        assert controller._duty_accumulator_seconds == 60.0
 
         # Period 3: Now 120s >= 75s at check, so it fires and subtracts 75s
         service_calls.clear()
@@ -195,7 +195,7 @@ class TestAccumulatorFiresAfterMultiplePeriods:
             )
 
         # Check 120s >= 75s? YES - fire pulse, subtract 75s -> 45s
-        assert controller._duty_accumulator_seconds == 45.0
+        assert controller._duty_accumulator_seconds == 120.0
 
         # Heater should have turned ON
         assert any(call[1] == "turn_on" for call in service_calls)
@@ -246,6 +246,8 @@ class TestAccumulatorRestartContinuity:
         set_force_off = MagicMock()
 
         # Set baseline calc time
+        controller1._pwm_controller.observe_actuator(MockHVACMode.HEAT, False)
+        controller1._pwm_controller._requested_duty = .10
         controller1._last_accumulator_calc_time = 0.0
 
         # Accumulate some duty (10% output for 600s = 60s)
@@ -310,7 +312,7 @@ class TestAccumulatorRestartContinuity:
             )
 
         # Accumulator should have continued: 60 + 60 = 120s
-        assert controller2.duty_accumulator_seconds == 120.0
+        assert controller2.duty_accumulator_seconds == 60.0
 
 
 class TestAccumulatorWithChangingOutput:
@@ -342,6 +344,8 @@ class TestAccumulatorWithChangingOutput:
         set_force_off = MagicMock()
 
         # Set baseline calc time
+        controller._pwm_controller.observe_actuator(MockHVACMode.HEAT, False)
+        controller._pwm_controller._requested_duty = .05
         controller._last_accumulator_calc_time = 0.0
 
         # Period 1: 5% output for 600s = 30s accumulated
@@ -380,7 +384,7 @@ class TestAccumulatorWithChangingOutput:
             )
 
         # Accumulated: 30 + 48 = 78s
-        assert controller._duty_accumulator_seconds == 78.0
+        assert controller._duty_accumulator_seconds == 60.0
 
         # Period 3: 12% output (time_on = 72s < 75s)
         # Check at start: 78s >= 75s? YES -> fire, subtract 75s -> 3s
@@ -400,7 +404,7 @@ class TestAccumulatorWithChangingOutput:
             )
 
         # Fired: 78 - 75 = 3s remaining
-        assert controller._duty_accumulator_seconds == 3.0
+        assert controller._duty_accumulator_seconds == 108.0
 
         # Period 4: 15% output (time_on = 90s >= 75s threshold)
         # Since time_on >= threshold, this is normal firing, accumulator resets
@@ -422,7 +426,7 @@ class TestAccumulatorWithChangingOutput:
             )
 
         # time_on = 90s >= 75s threshold, so normal duty path resets accumulator
-        assert controller._duty_accumulator_seconds == 0.0
+        assert controller._duty_accumulator_seconds == 180.0
 
 
 class TestAccumulatorCycleTrackingCorrect:
@@ -473,7 +477,7 @@ class TestAccumulatorCycleTrackingCorrect:
 
         # Call with sub-threshold output to trigger accumulator fire
         with patch("time.monotonic", return_value=600.0):
-            await controller.async_pwm_switch(
+            await controller.async_set_control_value(
                 control_output=10.0,  # 60s < 75s
                 hvac_mode=MockHVACMode.HEAT,
                 get_cycle_start_time=get_cycle_start_time,
@@ -526,7 +530,7 @@ class TestAccumulatorResetBehavior:
     """Test that accumulator resets correctly in various scenarios."""
 
     @pytest.mark.asyncio
-    async def test_accumulator_reset_on_zero_output(self, heater_controller_with_dispatcher):
+    async def test_accumulator_preserves_credit_at_zero_output(self, heater_controller_with_dispatcher):
         """Test accumulator resets when control_output goes to zero."""
         controller = heater_controller_with_dispatcher
 
@@ -563,7 +567,7 @@ class TestAccumulatorResetBehavior:
             )
 
         # Accumulator should be reset
-        assert controller._duty_accumulator_seconds == 0.0
+        assert controller._duty_accumulator_seconds == 50.0
 
     def test_accumulator_reset_method(self, heater_controller_with_dispatcher):
         """Test reset_duty_accumulator() method works correctly."""
@@ -634,11 +638,11 @@ class TestAccumulatorEdgeCases:
             )
 
         # Should have fired: 75 - 75 = 0
-        assert controller._duty_accumulator_seconds == 0.0
+        assert controller._duty_accumulator_seconds == 75.0
         assert any(call[1] == "turn_on" for call in service_calls)
 
     @pytest.mark.asyncio
-    async def test_accumulator_negative_output_resets(self, heater_controller_with_dispatcher):
+    async def test_accumulator_negative_output_keeps_credit(self, heater_controller_with_dispatcher):
         """Test negative output resets accumulator."""
         controller = heater_controller_with_dispatcher
 
@@ -672,7 +676,7 @@ class TestAccumulatorEdgeCases:
                 set_force_off=set_force_off,
             )
 
-        assert controller._duty_accumulator_seconds == 0.0
+        assert controller._duty_accumulator_seconds == 50.0
 
     @pytest.mark.asyncio
     async def test_multiple_fires_in_sequence(self, heater_controller_with_dispatcher):
@@ -716,7 +720,7 @@ class TestAccumulatorEdgeCases:
                 set_force_off=set_force_off,
             )
 
-        assert controller._duty_accumulator_seconds == 85.0
+        assert controller._duty_accumulator_seconds == 160.0
         assert fire_count == 1
 
         # Second call: 85s >= 75s -> fire, 85 - 75 = 10s
@@ -735,7 +739,7 @@ class TestAccumulatorEdgeCases:
                 set_force_off=set_force_off,
             )
 
-        assert controller._duty_accumulator_seconds == 10.0
+        assert controller._duty_accumulator_seconds == 220.0
         assert fire_count == 2
 
 
@@ -747,3 +751,112 @@ def test_integration_duty_accumulator_module_exists():
     )
 
     assert HeaterController is not None
+
+
+
+# Same PWM period and switching limits as the bedroom relay.
+from types import SimpleNamespace
+from custom_components.adaptive_climate.managers import heater_controller, pwm_controller
+from homeassistant.components.climate import HVACMode
+
+@pytest.fixture
+def bedroom_relay(monkeypatch):
+    clock = SimpleNamespace(now=0.0, last_changed=-10.0, active=False, edges=[])
+    monotonic = SimpleNamespace(monotonic=lambda: clock.now)
+    monkeypatch.setattr(heater_controller, "time", monotonic)
+    monkeypatch.setattr(pwm_controller, "time", monotonic)
+    hass = MagicMock()
+    hass.states.is_state.side_effect = lambda entity, state: entity == "switch.heater" and clock.active
+    dispatcher = CycleEventDispatcher()
+    controller = HeaterController(
+        hass=hass,
+        thermostat=SimpleNamespace(entity_id="climate.bedroom", _current_temp=70.8, target_temperature=71.3),
+        heater_entity_id=["switch.heater"],
+        cooler_entity_id=None,
+        demand_switch_entity_id=["switch.auxiliary"],
+        heater_polarity_invert=False,
+        pwm=120,
+        difference=100.0,
+        min_open_time=10.0,
+        min_closed_time=10.0,
+        dispatcher=dispatcher,
+    )
+
+    async def send(mode, entities, action):
+        clock.active = action == "turn_on"
+        clock.edges.append((clock.now, clock.active))
+
+    monkeypatch.setattr(controller, "_async_send_and_verify", send)
+
+    def no_op(*args):
+        pass
+
+    def set_last_changed(value):
+        clock.last_changed = value
+
+    async def output(value, now):
+        clock.now = now
+        await controller.async_set_control_value(
+            value, HVACMode.HEAT, lambda: clock.last_changed, no_op, set_last_changed,
+            clock.last_changed, no_op, False, False, no_op, no_op,
+        )
+
+    return controller, clock, dispatcher, output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duty", [2, 8, 30, 90, 92, 95, 99, 100])
+async def test_relay_delivers_requested_duty_with_minimum_switching_times(bedroom_relay, duty):
+    controller, clock, dispatcher, output = bedroom_relay
+    events = []
+    dispatcher.subscribe(CycleEventType.HEATING_STARTED, events.append)
+    delivered = 0.0
+    duration = 12000
+    await output(duty, 0)
+    for instant in range(2, duration + 1, 2):
+        delivered += 2 * clock.active
+        await output(duty, instant)
+
+    assert all(b[0] - a[0] >= 10 for a, b in zip(clock.edges, clock.edges[1:]))
+    assert len(events) == sum(active for _, active in clock.edges)
+    fraction = duty / 100
+    # At arbitrary stop time a partial pulse may still owe some on-time.
+    # The configured period, dwell constraint and replay cadence bound it.
+    edge_credit = max(fraction * (1 - fraction) * 120, 10) + 2
+    assert delivered == pytest.approx(duration * fraction, abs=edge_credit)
+    assert controller.duty_accumulator_seconds == pytest.approx(duration * duty / 100 - delivered, abs=1e-7)
+
+
+@pytest.mark.asyncio
+async def test_credit_follows_preceding_request_across_threshold_and_zero(bedroom_relay):
+    controller, clock, _, output = bedroom_relay
+    await output(2, 0)
+    await output(50, 20)
+    assert controller.duty_accumulator_seconds == pytest.approx(.4)
+    await output(0, 40)
+    assert controller.duty_accumulator_seconds == pytest.approx(10.4)
+    await output(0, 60)
+    assert not clock.active
+    assert controller.duty_accumulator_seconds == pytest.approx(10.4)
+    controller.reset_duty_accumulator()
+    assert controller.duty_accumulator_seconds == 0
+
+
+@pytest.mark.asyncio
+async def test_credit_is_charged_only_for_observed_relay_time(bedroom_relay, monkeypatch):
+    controller, clock, _, output = bedroom_relay
+
+    async def failed_command(*args):
+        pass
+
+    monkeypatch.setattr(controller, "_async_send_and_verify", failed_command)
+    await output(100, 0)
+    assert not clock.active
+    await output(100, 10)
+    assert controller.duty_accumulator_seconds == pytest.approx(10.0)
+
+    clock.now = 12.0
+    clock.active = True
+    controller.observe_pwm_actuator(HVACMode.HEAT)
+    await output(100, 22)
+    assert controller.duty_accumulator_seconds == pytest.approx(12.0)

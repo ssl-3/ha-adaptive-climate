@@ -477,7 +477,7 @@ class TestLastSeasonalShiftPersistence:
 
         assert learner2._validation._last_seasonal_shift is None
 
-    def test_seasonal_shift_auto_apply_block_survives_restart(self):
+    def test_seasonal_shift_remains_diagnostic_after_restart(self):
         """After restore, check_auto_apply_limits still enforces the block."""
         import datetime
         from homeassistant.util import dt as dt_util
@@ -492,10 +492,8 @@ class TestLastSeasonalShiftPersistence:
         learner2 = AdaptiveLearner(heating_type=HeatingType.RADIATOR)
         learner2.restore_from_dict(data)
 
-        # The block should still be active: check_auto_apply_limits returns an error string
-        result = learner2.check_auto_apply_limits(1.5, 0.01, 10.0)
-        assert result is not None
-        assert "Seasonal shift block" in result
+        assert learner2._last_seasonal_shift == one_day_ago
+        assert learner2.check_auto_apply_limits(1.0, 0.01, 1.0) is None
 
     def test_v10_migration_adds_null_seasonal_shift(self):
         """Migrating from v10 → v11 adds last_seasonal_shift=null."""

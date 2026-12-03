@@ -157,3 +157,63 @@ class TestSetControlValueDemandOrder:
             True,  # _is_device_active
             "heat",  # _hvac_mode.value
         )
+
+
+def test_fresh_repeat_keeps_pid_active_and_stale_report_uses_safety_output(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from homeassistant.components.climate import HVACMode
+
+    from custom_components.adaptive_climate import climate_control, climate_handlers
+
+    utcnow = datetime(2026, 12, 3, tzinfo=timezone.utc)
+    clock = SimpleNamespace(monotonic=lambda: 1000.0)
+    monkeypatch.setattr(climate_control, "time", clock)
+    monkeypatch.setattr(climate_handlers, "time", clock)
+    monkeypatch.setattr(climate_handlers.dt_util, "utcnow", lambda: utcnow)
+
+    class Thermostat(climate_control.ClimateControlMixin, climate_handlers.ClimateHandlersMixin):
+        pass
+
+    class HeatMode(str):
+        @property
+        def value(self):
+            return str(self)
+
+    thermostat = Thermostat()
+    thermostat._active = True
+    thermostat._hvac_mode = HeatMode(HVACMode.HEAT)
+    thermostat._zone_id = None
+    thermostat.water_temp_learning_gate_active = False
+    thermostat._sensor_stall = 30
+    thermostat._sensor_entity_id = "sensor.pico_temperature_temperature"
+    thermostat._last_sensor_update = float("-inf")
+    thermostat._output_safety = 0
+    thermostat._current_temp = 70.8
+    thermostat._target_temp = 71.3
+    thermostat._cycle_dispatcher = None
+    thermostat._cycle_tracker = None
+    thermostat._night_setback_controller = None
+    thermostat._temp_lock = asyncio.Lock()
+    thermostat._status_manager = SimpleNamespace(is_paused=lambda mode: False)
+    thermostat._maybe_record_ke_observation = MagicMock()
+    thermostat._async_schedule_milestone_check = MagicMock()
+    thermostat.async_write_ha_state = MagicMock()
+    thermostat.set_control_value = AsyncMock()
+    thermostat.calc_output = AsyncMock()
+    thermostat.hass = MagicMock()
+    sensor_state = SimpleNamespace(state="70.8", last_reported=utcnow - timedelta(seconds=45))
+    thermostat.hass.states.get.return_value = sensor_state
+
+    async def run():
+        await thermostat._async_control_heating()
+        thermostat.calc_output.assert_not_awaited()
+        assert thermostat._control_output == 0
+
+        sensor_state.last_reported = utcnow
+        await thermostat._async_control_heating()
+        thermostat.calc_output.assert_awaited_once_with(False)
+        assert thermostat._last_sensor_update == 1000.0
+
+    asyncio.run(run())

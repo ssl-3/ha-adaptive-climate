@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from math import exp
+from math import exp, isfinite
 
 from homeassistant.util import dt as dt_util
 
@@ -26,7 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 
 from ..const import (
     HeatingType,
-    MAX_UNDERSHOOT_KI_MULTIPLIER,
+    PID_LIMITS,
     MIN_CYCLES_FOR_LEARNING,
     SEVERE_UNDERSHOOT_MULTIPLIER,
     UNDERSHOOT_SATURATED_CYCLE_SHARE,
@@ -285,24 +285,8 @@ class UndershootDetector:
         if self._in_cooldown(last_history_adjustment_utc):
             return False
 
-        # Shared gate: Respect cumulative safety cap
-        # Always check cumulative multiplier (tracks total boosts across restarts)
-        if self.cumulative_ki_multiplier >= MAX_UNDERSHOOT_KI_MULTIPLIER:
-            return False
-
-        # Additional check: physics-based cap when baseline is available
-        if current_ki is not None and physics_baseline_ki is not None and physics_baseline_ki > 0:
-            actual_ratio = current_ki / physics_baseline_ki
-            if actual_ratio >= MAX_UNDERSHOOT_KI_MULTIPLIER:
-                return False
-
-        # H14: Guard against no-op adjustments at/near cap.
-        # When cumulative is just under 3.0 (floating-point), get_adjustment() can return
-        # ~1.0 → apply_adjustment records cooldown and resets state with zero actual Ki change.
-        # Treat any effective multiplier ≤ 1.001 as "already at cap".
-        _NO_OP_EPS = 0.001
-        effective_multiplier = self.get_adjustment(current_ki, physics_baseline_ki)
-        if effective_multiplier <= 1.0 + _NO_OP_EPS:
+        # Skip no-op increases at the absolute Ki bound.
+        if self.get_adjustment(current_ki) <= 1.001:
             return False
 
         # Check real-time mode
@@ -359,26 +343,13 @@ class UndershootDetector:
         current_ki: float | None = None,
         physics_baseline_ki: float | None = None,
     ) -> float:
-        """Get the Ki multiplier for this heating type.
-
-        Returns the configured ki_multiplier, clamped so neither the cumulative
-        multiplier nor, when current_ki and physics_baseline_ki are provided, the
-        actual Ki ratio vs the physics baseline passes the safety cap.
-
-        Args:
-            current_ki: Current Ki gain value (for physics-based cap calculation).
-            physics_baseline_ki: Physics-baseline Ki value (for physics-based cap calculation).
-
-        Returns:
-            Ki multiplier to apply (e.g., 1.20 for 20% increase).
-        """
+        """Return the candidate boost, bounded by the controller's absolute Ki limit."""
         multiplier = self._thresholds["ki_multiplier"]
-
-        max_allowed = MAX_UNDERSHOOT_KI_MULTIPLIER / self.cumulative_ki_multiplier
-        if current_ki is not None and physics_baseline_ki is not None and physics_baseline_ki > 0:
-            actual_ratio = current_ki / physics_baseline_ki
-            max_allowed = min(max_allowed, MAX_UNDERSHOOT_KI_MULTIPLIER / actual_ratio)
-        return min(multiplier, max_allowed)
+        if current_ki is None:
+            return multiplier
+        if not isfinite(current_ki) or current_ki <= 0:
+            return 1.0
+        return max(1.0, min(multiplier, PID_LIMITS["ki_max"] / current_ki))
 
     def apply_adjustment(
         self,
@@ -397,16 +368,8 @@ class UndershootDetector:
         Returns:
             The multiplier that was applied.
         """
-        # C08: Clamp multiplier ≥ 1.0 — get_adjustment() can return ≤ 0 when cumulative
-        # is corrupt (e.g. bad restore produces negative max_allowed).  Applying a negative
-        # multiplier would flip cumulative negative and permanently break the cap gate.
-        multiplier = max(1.0, self.get_adjustment(current_ki, physics_baseline_ki))
-
-        # Update shared cumulative multiplier, clamped to [1.0, cap] for safety
-        self.cumulative_ki_multiplier = min(
-            MAX_UNDERSHOOT_KI_MULTIPLIER,
-            max(1.0, self.cumulative_ki_multiplier * multiplier),
-        )
+        multiplier = self.get_adjustment(current_ki)
+        self.cumulative_ki_multiplier = max(1.0, self.cumulative_ki_multiplier) * multiplier
 
         # Record adjustment time for cooldown enforcement (wall-clock, survives restarts)
         self.last_adjustment_time = dt_util.utcnow()

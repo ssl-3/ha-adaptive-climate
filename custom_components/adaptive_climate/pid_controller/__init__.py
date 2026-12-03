@@ -24,9 +24,7 @@ except (ImportError, ValueError):
         "forced_air": {"decay_exponent": 0.5},
     }
 
-# Minimum time delta (seconds) required for integral/derivative updates
-# Rationale: 5s allows 5s sensor intervals, provides 5:1 SNR for 0.1°C noise, 102x safety margin vs 0.049s spike
-# Balances responsiveness with noise rejection for fast sensor update rates
+# Minimum elapsed time in the derivative measurement window (seconds).
 MIN_DT_FOR_DERIVATIVE = 5.0
 
 # Threshold (°C) for bumpless transfer: skip if setpoint changed or error exceeds this
@@ -192,6 +190,8 @@ class PID:
         self._derivative = 0.0
         self._derivative_filtered = 0.0  # EMA-filtered derivative value
         self._derivative_filter_alpha = derivative_filter_alpha
+        self._derivative_elapsed = 0.0
+        self._derivative_displacement = 0.0
         self._last_set_point = 0
         self._set_point = 0
         self._input = None
@@ -447,8 +447,8 @@ class PID:
             external: Current external (Ke) term value.
             feedforward: Current feedforward (F) term value.
         """
-        i_max = self._out_max - external - feedforward
-        i_min = self._out_min - external - feedforward
+        i_max = self._out_max - external + feedforward
+        i_min = self._out_min - external + feedforward
         self._integral = max(min(self._integral, i_max), i_min)
 
     def scale_integral(self, factor: float) -> None:
@@ -499,13 +499,8 @@ class PID:
         # Output = P + I + D + E - F, so I = Output - P - E + F (D=0 on first calc after OFF)
         required_integral = self._last_output_before_off - self._proportional - self._external + self._feedforward
 
-        # Clamp to valid range accounting for external and feedforward terms
-        required_integral = max(
-            min(required_integral, self._out_max - self._external - self._feedforward),
-            self._out_min - self._external - self._feedforward,
-        )
-
         self._integral = required_integral
+        self.clamp_integral(self._external, self._feedforward)
         _LOGGER.debug(
             "Bumpless transfer: set integral to %.2f%% to maintain output %.2f%%",
             self._integral,
@@ -549,7 +544,10 @@ class PID:
         self._input_time = None
         self._last_input = None
         self._last_input_time = None
+        self._derivative = 0.0
         self._derivative_filtered = 0.0
+        self._derivative_elapsed = 0.0
+        self._derivative_displacement = 0.0
         if self._thermal_recovery is not None:
             self._thermal_recovery.reset()
 
@@ -766,9 +764,8 @@ class PID:
         if self.has_transfer_state:
             self.prepare_bumpless_transfer()
 
-        # Apply timing threshold to prevent derivative spikes from rapid non-sensor calls
-        # Only update integral and derivative if dt >= MIN_DT_FOR_DERIVATIVE
-        if self._dt >= MIN_DT_FOR_DERIVATIVE:
+        # Derivative noise protection must not discard elapsed integral time.
+        if self._dt > 0:
             # Back-calculation anti-windup: prevent windup when saturated AND error drives further saturation
             # Allow wind-down when error opposes saturation (e.g., saturated high but error negative)
             # Integrate continuously; do not reset on setpoint change
@@ -829,49 +826,24 @@ class PID:
                 if is_overhang and self._integral_exp_decay_tau:
                     self._integral *= math.exp(-dt_hours / self._integral_exp_decay_tau)
 
-            # Integral clamping accounts for external and feedforward terms to ensure total output respects bounds
-            # Formula: I_max = out_max - E - F, I_min = out_min - E - F
-            # This ensures P + I + D + E - F stays within [out_min, out_max]
-            # After v0.7.0 Ke reduction (100x), E typically <1%, leaving >99% headroom for integral
-            # Feedforward (F) reduces available headroom when thermal coupling is active
-            # Note: Clamping always runs (not just when accumulating) to handle feedforward changes
-            self._integral = max(
-                min(self._integral, self._out_max - self._external - self._feedforward),
-                self._out_min - self._external - self._feedforward,
-            )
+            self.clamp_integral(self._external, self._feedforward)
 
-            # Calculate derivative
-            # Convert dt to hours for dimensional correctness
-            # Kd has units of %/(°C/hour), so dt must be in hours
-            dt_hours = self._dt / 3600.0
-            raw_derivative = -(self._Kd * self._input_diff) / dt_hours
-
-            # Apply EMA filter to reduce sensor noise amplification
-            # Formula: filtered = alpha * raw + (1 - alpha) * prev_filtered
-            # alpha = 1.0 disables filter (no filtering)
-            # alpha = 0.0 gives maximum filtering (derivative becomes constant)
-            self._derivative_filtered = (
-                self._derivative_filter_alpha * raw_derivative
-                + (1.0 - self._derivative_filter_alpha) * self._derivative_filtered
-            )
-            self._derivative = self._derivative_filtered
-
-        elif self._dt > 0:
-            # dt is positive but below threshold - freeze I and D at last values
-            # Prevents derivative spikes from rapid non-sensor calls (external, contact, periodic loop)
-            # Integral and derivative remain unchanged from previous calculation
-            _LOGGER.debug(
-                "PID: dt=%.3fs < %.1fs threshold, freeze I=%.2f D=%.2f (rapid non-sensor call)",
-                self._dt,
-                MIN_DT_FOR_DERIVATIVE,
-                self._integral,
-                self._derivative_filtered,
-            )
-        else:
-            # First call (dt=0) - initialize D to zero, preserve restored I
-            # Note: Don't reset integral - it may have been restored from previous session
+        if self._dt < 0 or self._last_input is None or self._last_input_time is None:
             self._derivative = 0.0
             self._derivative_filtered = 0.0
+            self._derivative_elapsed = 0.0
+            self._derivative_displacement = 0.0
+        else:
+            # Retain the net displacement even if multiple callbacks share a timestamp.
+            self._derivative_elapsed += self._dt
+            self._derivative_displacement += self._input_diff
+            if self._derivative_elapsed >= MIN_DT_FOR_DERIVATIVE:
+                raw_derivative = -self._Kd * self._derivative_displacement * 3600.0 / self._derivative_elapsed
+                alpha = self._derivative_filter_alpha
+                self._derivative_filtered += alpha * (raw_derivative - self._derivative_filtered)
+                self._derivative = self._derivative_filtered
+                self._derivative_elapsed = 0.0
+                self._derivative_displacement = 0.0
 
         # Compute PID Output
         # Formula: output = P + I + D + E - F

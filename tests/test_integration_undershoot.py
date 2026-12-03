@@ -180,27 +180,14 @@ class TestUndershootDetectionIntegration:
         new_ki = adaptive_learner.check_undershoot_adjustment(cycles_completed=MIN_CYCLES_FOR_LEARNING, current_ki=10.0)
         assert new_ki is None
 
-    def test_adjustment_respects_cumulative_cap(self, mock_thermostat, adaptive_learner):
-        """Test that cumulative Ki multiplier respects safety cap."""
+    def test_adjustment_at_high_cumulative_ratio_respects_absolute_bound(self, mock_thermostat, adaptive_learner):
         detector = adaptive_learner.undershoot_detector
-
-        # Set cumulative multiplier near cap (3.0)
-        detector.cumulative_ki_multiplier = 2.9
-
-        # Accumulate debt
+        detector.cumulative_ki_multiplier = 4.0
         detector.time_below_target = 4.0 * 3600.0
         detector.thermal_debt = 2.4
-
-        # Check adjustment
-        current_ki = 10.0
-        new_ki = adaptive_learner.check_undershoot_adjustment(cycles_completed=0, current_ki=current_ki)
-
-        if new_ki is not None:
-            # If adjustment was allowed, verify it didn't exceed cap
-            multiplier = new_ki / current_ki
-            # Cumulative multiplier after this adjustment
-            new_cumulative = detector.cumulative_ki_multiplier
-            assert new_cumulative <= 3.0  # MAX_UNDERSHOOT_KI_MULTIPLIER
+        new_ki = adaptive_learner.check_undershoot_adjustment(cycles_completed=0, current_ki=900.0)
+        assert new_ki == pytest.approx(1000.0)
+        assert detector.cumulative_ki_multiplier > 4.0
 
     def test_resets_on_temperature_recovery(self, mock_thermostat, adaptive_learner):
         """Test that detector resets when temperature rises above setpoint."""
@@ -418,8 +405,8 @@ class TestPersistentUndershootCatch22:
         new_ki = learner.check_undershoot_adjustment(cycles_completed=15, current_ki=11.5)
         assert new_ki is not None
 
-    def test_catch22_respects_cumulative_cap(self):
-        """Test that severe undershoot still respects cumulative Ki cap."""
+    def test_catch22_is_not_blocked_by_cumulative_ratio(self):
+        """Severe undershoot can still justify a step above the old ratio cap."""
         learner = AdaptiveLearner(heating_type=HeatingType.FLOOR_HYDRONIC)
         detector = learner.undershoot_detector
 
@@ -430,9 +417,8 @@ class TestPersistentUndershootCatch22:
         detector.thermal_debt = 5.0
         detector.time_below_target = 8.0 * 3600.0
 
-        # Should NOT adjust - at cap
         new_ki = learner.check_undershoot_adjustment(cycles_completed=15, current_ki=10.0)
-        assert new_ki is None, "Expected cumulative cap to block adjustment"
+        assert new_ki == pytest.approx(12.0)
 
     def test_catch22_different_heating_types(self):
         """Test catch-22 resolution works for different heating types."""

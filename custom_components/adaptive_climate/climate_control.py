@@ -13,7 +13,6 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, UNDERSHOOT_SATURATION_FRACTION, PIDChangeReason
 from .managers.events import TemperatureUpdateEvent
-from .managers.pid_tuning import calculate_physics_gains
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -144,6 +143,10 @@ class ClimateControlMixin:
             # pause (after a re-open) is correctly detected as a fresh transition.
             self._contact_was_paused = False
 
+            if self._sensor_stall:
+                sensor_state = self.hass.states.get(self._sensor_entity_id)
+                if self._finite_sensor_temperature(sensor_state) is not None:
+                    self._remember_sensor_report(sensor_state)
             if self._sensor_stall != 0 and time.monotonic() - self._last_sensor_update > self._sensor_stall:
                 # sensor not updated for too long, considered as stall, set to safety level
                 self._control_output = self._output_safety
@@ -197,18 +200,14 @@ class ClimateControlMixin:
                             cycles_completed = adaptive_learner.get_cycle_count()
                             current_ki = self._pid_controller.ki
                             pid_history = self._gains_manager.get_history()
-                            try:
-                                physics = calculate_physics_gains(self)
-                            except ValueError:
-                                _LOGGER.debug("%s: no physics Ki, cumulative Ki cap only", self.entity_id)
-                                physics = None
-                            new_ki = adaptive_learner.check_undershoot_adjustment(
-                                cycles_completed,
-                                current_ki,
-                                pid_history,
-                                mode=self._hvac_mode,
-                                physics_ki=physics[2] if physics else None,
-                            )
+                            new_ki = None
+                            if not adaptive_learner.is_in_validation_mode():
+                                new_ki = adaptive_learner.check_undershoot_adjustment(
+                                    cycles_completed,
+                                    current_ki,
+                                    pid_history,
+                                    mode=self._hvac_mode,
+                                )
 
                             if new_ki is not None:
                                 # Integral is stored in output units, not integrated

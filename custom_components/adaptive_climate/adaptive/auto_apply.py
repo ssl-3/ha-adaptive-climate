@@ -89,8 +89,9 @@ class AutoApplyManager:
         This method performs a comprehensive safety check before auto-applying
         PID adjustments. It enforces:
         1. Validation mode check (skip if validating previous auto-apply)
-        2. Safety limits (lifetime, seasonal, drift, shift cooldown)
-        3. Seasonal shift detection
+        2. Finite current gains
+
+        Seasonal shifts are recorded for diagnostics.
 
         Learning status is not a gate: confidence only rises once the gains are
         good, so waiting for it would lock tuning out. The returned min_cycles
@@ -127,7 +128,7 @@ class AutoApplyManager:
             _LOGGER.debug("Auto-apply blocked: currently in validation mode, waiting for validation to complete")
             return False, None, None, None
 
-        # Check 2: Safety limits (lifetime, seasonal, drift, shift cooldown)
+        # Invalid gains cannot seed a candidate.
         limit_msg = validation_manager.check_auto_apply_limits(
             current_kp, current_ki, current_kd, heating_auto_apply_count, cooling_auto_apply_count, pid_history
         )
@@ -135,16 +136,8 @@ class AutoApplyManager:
             _LOGGER.warning(f"Auto-apply blocked: {limit_msg}")
             return False, None, None, None
 
-        # Check 3: Seasonal shift detection
         if outdoor_temp is not None and validation_manager.check_seasonal_shift(outdoor_temp):
-            from ..const import SEASONAL_SHIFT_BLOCK_DAYS
-
             validation_manager.record_seasonal_shift()
-            _LOGGER.warning(
-                "Auto-apply blocked: seasonal temperature shift detected, "
-                f"blocking for {SEASONAL_SHIFT_BLOCK_DAYS} days"
-            )
-            return False, None, None, None
 
         # Get heating-type-specific thresholds
         thresholds = get_auto_apply_thresholds(self._heating_type, mode)

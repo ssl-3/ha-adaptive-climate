@@ -1,6 +1,6 @@
 """PWM (Pulse Width Modulation) controller for Adaptive Climate integration.
 
-Manages duty accumulation for sub-threshold PID outputs and PWM switching logic.
+Tracks requested and delivered on-time across relay cycles.
 """
 
 from __future__ import annotations
@@ -27,12 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class PWMController:
-    """Controller for PWM (Pulse Width Modulation) operations.
-
-    Handles duty accumulation for sub-threshold PID outputs and PWM switching.
-    When PID output is too small to sustain min_open_time, the controller
-    accumulates "duty credit" over time until enough accumulates to fire a minimum pulse.
-    """
+    """Schedule PWM against observed relay state and cycle limits."""
 
     def __init__(
         self,
@@ -66,9 +61,11 @@ class PWMController:
         self._transport_delay: float = 0.0
         self._heat_pipeline: HeatPipeline | None = heat_pipeline
 
-        # Duty accumulator for sub-threshold outputs
-        self._duty_accumulator_seconds: float = 0.0
+        self._duty_accumulator_seconds = 0.0
         self._last_accumulator_calc_time: float | None = None
+        self._requested_duty = 0.0
+        self._observed_on = False
+        self._mode: HVACMode | None = None
 
     def update_open_closed_times(
         self,
@@ -128,6 +125,17 @@ class PWMController:
         """
         self._duty_accumulator_seconds = 0.0
         self._last_accumulator_calc_time = None
+        self._requested_duty = 0.0
+        self._mode = None
+
+    def observe_actuator(self, hvac_mode: HVACMode, active: bool) -> None:
+        now = time.monotonic()
+        if self._mode == hvac_mode and self._last_accumulator_calc_time is not None:
+            elapsed = now - self._last_accumulator_calc_time
+            self._duty_accumulator_seconds += elapsed * (self._requested_duty - self._observed_on)
+        self._last_accumulator_calc_time = now
+        self._observed_on = active
+        self._mode = hvac_mode
 
     def _calculate_heat_duration(
         self,
@@ -247,23 +255,50 @@ class PWMController:
             set_force_on: Callback to set force on flag
             set_force_off: Callback to set force off flag
         """
-        entities = heater_controller.get_entities(hvac_mode)
-        thermostat_entity_id = self._thermostat.entity_id
+        active = heater_controller.is_active(hvac_mode)
+        if self._mode is not None and self._mode != hvac_mode:
+            self.reset_duty_accumulator()
+        self.observe_actuator(hvac_mode, active)
 
-        time_passed = time.monotonic() - time_changed
-
-        # Handle no-demand cases - reset accumulator and turn off
-        # HEAT mode: positive output = demand, zero/negative = no demand
-        # COOL mode: negative output = demand, zero/positive = no demand
+        requested = abs(control_output)
         no_demand = (
             control_output == 0
             or (hvac_mode == HVACMode.HEAT and control_output < 0)
             or (hvac_mode == HVACMode.COOL and control_output > 0)
         )
         if no_demand:
-            self._duty_accumulator_seconds = 0.0
-            self._last_accumulator_calc_time = None
-            transitioned = await heater_controller.async_turn_off(
+            duty = 0.0
+        elif requested >= self._difference:
+            duty = 1.0
+        else:
+            # For a direct actuator the duty is exactly the requested power fraction.
+            on_time = self._calculate_heat_duration(requested, self._difference)
+            if self._heat_pipeline is not None:
+                # Hydronic residual heat reduces the next required heat delivery.
+                on_time = max(0.0, on_time - self._heat_pipeline.committed_heat_remaining(time.monotonic()))
+                if on_time > 0:
+                    on_time += self._valve_actuation_time
+            elif self._transport_delay or self._valve_actuation_time:
+                on_time += self._transport_delay + self._valve_actuation_time
+            duty = min(1.0, on_time / self._pwm)
+        self._requested_duty = duty
+
+        # At a steady duty d, a full off interval builds d*(1-d)*period
+        # seconds of credit. Minimum switching times can defer either edge.
+        # Keep the residual so subsequent pulses correct for the deferral.
+        credit = self._duty_accumulator_seconds
+        if duty == 0:
+            turn_on = False
+        elif duty == 1:
+            turn_on = True
+        elif active:
+            turn_on = credit > 0 and not force_off
+        else:
+            turn_on = (duty * (1 - duty) * self._pwm <= credit or force_on) and not force_off
+
+        if turn_on != active:
+            command = heater_controller.async_turn_on if turn_on else heater_controller.async_turn_off
+            transitioned = await command(
                 hvac_mode=hvac_mode,
                 get_cycle_start_time=get_cycle_start_time,
                 set_is_heating=set_is_heating,
@@ -271,217 +306,7 @@ class PWMController:
             )
             if transitioned:
                 set_time_changed(get_cycle_start_time())
-            set_force_on(False)
-            set_force_off(False)
-            return
-
-        # Compute time_on based on PWM duration and PID output
-        # Use calculate_adjusted_on_time to account for valve actuation delay
-        time_on = self.calculate_adjusted_on_time(
-            control_output=abs(control_output),
-            difference=self._difference,
-        )
-        time_off = self._pwm - time_on
-
-        # For accumulation check, use raw heat duration (not adjusted on-time)
-        heat_duration = self._calculate_heat_duration(
-            control_output=abs(control_output),
-            difference=self._difference,
-        )
-
-        # If calculated heat duration < min_open_time, accumulate duty
-        if 0 < heat_duration < self._min_open_time:
-            # If heater is already ON (e.g., during minimum pulse), don't accumulate
-            # but DO try to turn off (respects min_cycle protection internally)
-            if heater_controller.is_active(hvac_mode):
-                _LOGGER.debug(
-                    "%s: Sub-threshold output but heater already ON - attempting turn off",
-                    thermostat_entity_id,
-                )
-                # Reset accumulator to prevent immediate re-firing after turn-off
-                self._duty_accumulator_seconds = 0.0
-                self._last_accumulator_calc_time = None
-                transitioned = await heater_controller.async_turn_off(
-                    hvac_mode=hvac_mode,
-                    get_cycle_start_time=get_cycle_start_time,
-                    set_is_heating=set_is_heating,
-                    set_last_heat_cycle_time=set_last_heat_cycle_time,
-                )
-                if transitioned:
-                    set_time_changed(get_cycle_start_time())
-                set_force_on(False)
-                set_force_off(False)
-                return
-
-            # Check if accumulator has already reached threshold to fire minimum pulse
-            if self._duty_accumulator_seconds >= self._min_open_time:
-                # Safety check: don't fire if heating would be counterproductive
-                # (This can happen after restart when PID integral keeps output positive
-                # even though temperature is already above setpoint)
-                current_temp = getattr(self._thermostat, "_current_temp", None)
-                target_temp = getattr(self._thermostat, "_target_temp", None)
-                if isinstance(current_temp, (int, float)) and isinstance(target_temp, (int, float)):
-                    if hvac_mode == HVACMode.HEAT and current_temp >= target_temp:
-                        _LOGGER.info(
-                            "%s: Accumulator threshold reached but skipping pulse - "
-                            "temp %.2f°C already at/above target %.2f°C. Resetting accumulator.",
-                            thermostat_entity_id,
-                            current_temp,
-                            target_temp,
-                        )
-                        self._duty_accumulator_seconds = 0.0
-                        self._last_accumulator_calc_time = None
-                        await heater_controller.async_turn_off(
-                            hvac_mode=hvac_mode,
-                            get_cycle_start_time=get_cycle_start_time,
-                            set_is_heating=set_is_heating,
-                            set_last_heat_cycle_time=set_last_heat_cycle_time,
-                        )
-                        set_force_on(False)
-                        set_force_off(False)
-                        return
-                    elif hvac_mode == HVACMode.COOL and current_temp <= target_temp:
-                        _LOGGER.info(
-                            "%s: Accumulator threshold reached but skipping pulse - "
-                            "temp %.2f°C already at/below target %.2f°C. Resetting accumulator.",
-                            thermostat_entity_id,
-                            current_temp,
-                            target_temp,
-                        )
-                        self._duty_accumulator_seconds = 0.0
-                        self._last_accumulator_calc_time = None
-                        await heater_controller.async_turn_off(
-                            hvac_mode=hvac_mode,
-                            get_cycle_start_time=get_cycle_start_time,
-                            set_is_heating=set_is_heating,
-                            set_last_heat_cycle_time=set_last_heat_cycle_time,
-                        )
-                        set_force_on(False)
-                        set_force_off(False)
-                        return
-
-                _LOGGER.info(
-                    "%s: Accumulator threshold reached (%.0fs >= %.0fs). Firing minimum pulse.",
-                    thermostat_entity_id,
-                    self._duty_accumulator_seconds,
-                    self._min_open_time,
-                )
-                # Set demand state before turning on
-                heater_controller._has_demand = True
-
-                # Only debit duty credit after a minimum pulse is accepted.
-                transitioned = await heater_controller.async_turn_on(
-                    hvac_mode=hvac_mode,
-                    get_cycle_start_time=get_cycle_start_time,
-                    set_is_heating=set_is_heating,
-                    set_last_heat_cycle_time=set_last_heat_cycle_time,
-                )
-                if transitioned:
-                    set_time_changed(get_cycle_start_time())
-                    self._duty_accumulator_seconds -= self._min_open_time
-
-                set_force_on(False)
-                set_force_off(False)
-                return
-
-            # Below threshold - accumulate duty scaled by actual elapsed time
-            # heat_duration is for the full PWM period; scale by actual interval
-            current_time = time.monotonic()
-            if self._last_accumulator_calc_time is not None:
-                actual_dt = current_time - self._last_accumulator_calc_time
-                # duty_to_add = actual_dt * (heat_duration / pwm) = actual_dt * duty_fraction
-                duty_to_add = actual_dt * heat_duration / self._pwm
-            else:
-                # First calculation - don't accumulate, just set baseline
-                duty_to_add = 0.0
-            self._last_accumulator_calc_time = current_time
-
-            self._duty_accumulator_seconds = min(
-                self._duty_accumulator_seconds + duty_to_add,
-                self._max_accumulator,
-            )
-            _LOGGER.debug(
-                "%s: Sub-threshold output - accumulated %.1fs (total: %.0fs / %.0fs)",
-                thermostat_entity_id,
-                duty_to_add,
-                self._duty_accumulator_seconds,
-                self._min_open_time,
-            )
-            await heater_controller.async_turn_off(
-                hvac_mode=hvac_mode,
-                get_cycle_start_time=get_cycle_start_time,
-                set_is_heating=set_is_heating,
-                set_last_heat_cycle_time=set_last_heat_cycle_time,
-            )
-            set_force_on(False)
-            set_force_off(False)
-            return
-
-        # Normal duty threshold met - reset accumulator
-        self._duty_accumulator_seconds = 0.0
-        self._last_accumulator_calc_time = None
-
-        if 0 < time_off < self._min_closed_time:
-            # time_off is too short, increase time_on and time_off
-            time_on *= self._min_closed_time / time_off
-            # Clamp time_on to ensure time_off remains at least min_closed_time
-            time_on = min(time_on, self._pwm - self._min_closed_time)
-            time_off = self._min_closed_time
-
-        is_device_active = heater_controller.is_active(hvac_mode)
-
-        # Calculate when to send the close command (earlier by half valve actuation time)
-        close_command_offset = self.get_close_command_offset()
-        time_to_close = time_on - close_command_offset
-
-        if is_device_active:
-            if time_to_close <= time_passed or force_off:
-                _LOGGER.info("%s: ON time passed. Request turning OFF %s", thermostat_entity_id, ", ".join(entities))
-                transitioned = await heater_controller.async_turn_off(
-                    hvac_mode=hvac_mode,
-                    get_cycle_start_time=get_cycle_start_time,
-                    set_is_heating=set_is_heating,
-                    set_last_heat_cycle_time=set_last_heat_cycle_time,
-                )
-                if transitioned:
-                    set_time_changed(get_cycle_start_time())
-            else:
-                _LOGGER.info(
-                    "%s: Time until %s turns OFF: %s sec",
-                    thermostat_entity_id,
-                    ", ".join(entities),
-                    int(time_to_close - time_passed),
-                )
-                await heater_controller.async_turn_on(
-                    hvac_mode=hvac_mode,
-                    get_cycle_start_time=get_cycle_start_time,
-                    set_is_heating=set_is_heating,
-                    set_last_heat_cycle_time=set_last_heat_cycle_time,
-                )
-        else:
-            if time_off <= time_passed or force_on:
-                _LOGGER.info("%s: OFF time passed. Request turning ON %s", thermostat_entity_id, ", ".join(entities))
-                transitioned = await heater_controller.async_turn_on(
-                    hvac_mode=hvac_mode,
-                    get_cycle_start_time=get_cycle_start_time,
-                    set_is_heating=set_is_heating,
-                    set_last_heat_cycle_time=set_last_heat_cycle_time,
-                )
-                if transitioned:
-                    set_time_changed(get_cycle_start_time())
-            else:
-                _LOGGER.info(
-                    "%s: Time until %s turns ON: %s sec",
-                    thermostat_entity_id,
-                    ", ".join(entities),
-                    int(time_off - time_passed),
-                )
-                await heater_controller.async_turn_off(
-                    hvac_mode=hvac_mode,
-                    get_cycle_start_time=get_cycle_start_time,
-                    set_is_heating=set_is_heating,
-                    set_last_heat_cycle_time=set_last_heat_cycle_time,
-                )
+            self.observe_actuator(hvac_mode, heater_controller.is_active(hvac_mode))
 
         set_force_on(False)
         set_force_off(False)

@@ -783,20 +783,19 @@ class TestAdaptiveLearnerConvergenceTracking:
 
         assert learner.is_pid_converged_for_ke() is False
 
-    def test_convergence_handles_none_values(self):
+    def test_missing_measurements_do_not_enable_ke_learning(self):
         """Test that None values in metrics are handled correctly."""
         learner = AdaptiveLearner()
 
         # Add cycles with some None values
         for _ in range(MIN_CONVERGENCE_CYCLES_FOR_KE):
             metrics = CycleMetrics(
-                overshoot=None,  # Will default to 0.0
+                overshoot=None,
                 undershoot=None,
-                settling_time=None,  # Will default to 0.0
+                settling_time=None,
                 oscillations=0,
-                rise_time=None,  # Will default to 0.0
+                rise_time=None,
             )
             learner.update_convergence_tracking(metrics)
 
-        # Should converge since None defaults to 0.0 which is within thresholds
-        assert learner.is_pid_converged_for_ke() is True
+        assert learner.is_pid_converged_for_ke() is False

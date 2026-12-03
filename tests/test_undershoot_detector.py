@@ -315,32 +315,13 @@ class TestCumulativeKiCap:
         # Should not adjust - cumulative multiplier approaching cap (2.8 * 1.15 = 3.22 > 3.0)
         assert detector.should_adjust_ki(cycles_completed=0) is False
 
-    def test_blocks_adjustment_at_cap(self, detector):
-        """Test that adjustment is blocked when at cap."""
-        detector.cumulative_ki_multiplier = MAX_UNDERSHOOT_KI_MULTIPLIER
-
-        # Trigger adjustment conditions
+    def test_absolute_ki_bound_blocks_the_adjustment(self, detector):
         detector.update(temp=18.0, setpoint=20.0, dt_seconds=14400.0, cold_tolerance=0.5)
+        assert detector.should_adjust_ki(cycles_completed=0, current_ki=1000.0) is False
 
-        # Should not adjust - at cap
-        assert detector.should_adjust_ki(cycles_completed=0) is False
-
-    def test_noop_gate_blocks_near_cap(self, detector):
-        """H14: effective multiplier ≤ 1.001 → should_adjust_ki returns False (no-op gate).
-
-        When cumulative is just below 3.0 (floating-point), get_adjustment() returns
-        a value barely above 1.0.  Applying that would record cooldown and reset state
-        with zero actual Ki benefit.  The gate prevents this.
-        """
-        # Set cumulative to just under cap so effective multiplier ≈ 1.0
-        # cumulative = 2.9999 → max_allowed = 3.0 / 2.9999 ≈ 1.0000333
-        detector.cumulative_ki_multiplier = 2.9999
-
-        # Build up enough undershoot to otherwise trigger
+    def test_negligible_step_at_absolute_bound_is_skipped(self, detector):
         detector.update(temp=18.0, setpoint=20.0, dt_seconds=14400.0, cold_tolerance=0.5)
-
-        # H14 gate: effective_multiplier ≈ 1.0003 ≤ 1.001 → blocked
-        assert detector.should_adjust_ki(cycles_completed=0) is False
+        assert detector.should_adjust_ki(cycles_completed=0, current_ki=999.9) is False
 
     def test_negative_cumulative_self_heals_on_apply(self, detector):
         """C08: a corrupt persisted negative cumulative is self-healed by apply_adjustment.
@@ -363,25 +344,17 @@ class TestCumulativeKiCap:
         # And must not exceed cap
         assert detector.cumulative_ki_multiplier <= MAX_UNDERSHOOT_KI_MULTIPLIER
 
-    def test_overshooting_cumulative_clamped_on_apply(self, detector):
-        """C08: cumulative is clamped to MAX_UNDERSHOOT_KI_MULTIPLIER even when product overshoots."""
-        # Set cumulative slightly below cap
+    def test_cumulative_boost_is_diagnostic(self, detector):
         detector.cumulative_ki_multiplier = 2.9
-
-        # Build undershoot — effective multiplier = min(1.20, 3.0/2.9) ≈ 1.034
-        detector.update(temp=18.0, setpoint=20.0, dt_seconds=14400.0, cold_tolerance=0.5)
-        # Note: H14 gate passes because 1.034 > 1.001
-
-        detector.apply_adjustment()
-
-        # Result clamped at MAX regardless of product
-        assert detector.cumulative_ki_multiplier <= MAX_UNDERSHOOT_KI_MULTIPLIER
+        multiplier = detector.apply_adjustment(current_ki=10.0)
+        assert detector.cumulative_ki_multiplier == pytest.approx(2.9 * multiplier)
+        assert detector.cumulative_ki_multiplier > 3.0
 
 
 class TestPhysicsBasedKiCap:
     """Test physics-based Ki cap (actual Ki ratio vs physics baseline)."""
 
-    def test_physics_cap_blocks_when_ratio_at_max(self, detector):
+    def test_physics_ratio_allows_when_ratio_at_max(self, detector):
         """Test that physics-based cap blocks adjustment when Ki is 3x physics baseline."""
         # Accumulate undershoot conditions
         detector.update(temp=18.0, setpoint=20.0, dt_seconds=14400.0, cold_tolerance=0.5)
@@ -393,7 +366,7 @@ class TestPhysicsBasedKiCap:
                 current_ki=0.03,
                 physics_baseline_ki=0.01,
             )
-            is False
+            is True
         )
 
     def test_physics_cap_allows_when_ratio_below_max(self, detector):
@@ -411,13 +384,13 @@ class TestPhysicsBasedKiCap:
             is True
         )
 
-    def test_physics_cap_ignores_stale_cumulative_multiplier(self, detector):
+    def test_physics_ratio_ignores_stale_cumulative_multiplier(self, detector):
         """Test that physics cap works correctly even with wrong cumulative_ki_multiplier."""
         # Accumulate undershoot conditions
         detector.update(temp=18.0, setpoint=20.0, dt_seconds=14400.0, cold_tolerance=0.5)
 
         # Simulate the bug: cumulative_ki_multiplier reset to 1.0 on restart,
-        # but actual Ki is 4.5x the physics baseline (should be blocked)
+        # but actual Ki is 4.5x the physics baseline (can continue)
         detector.cumulative_ki_multiplier = 1.0  # Wrong value (e.g. after restart)
 
         # Without physics params: would wrongly allow boost (cumulative=1.0 < 3.0)
@@ -430,18 +403,11 @@ class TestPhysicsBasedKiCap:
                 current_ki=0.045,  # 4.5x actual
                 physics_baseline_ki=0.01,
             )
-            is False
+            is True
         )
 
-    def test_get_adjustment_uses_physics_cap(self, detector):
-        """Test that get_adjustment uses physics-based cap when params are provided."""
-        # current_ki=0.028, baseline=0.01 -> actual_ratio=2.8
-        # max_allowed = 3.0 / 2.8 = 1.071
-        # configured multiplier = 1.20 (floor_hydronic)
-        # result = min(1.20, 1.071) = 1.071
-        result = detector.get_adjustment(current_ki=0.028, physics_baseline_ki=0.01)
-        expected = MAX_UNDERSHOOT_KI_MULTIPLIER / 2.8
-        assert result == pytest.approx(expected, abs=0.001)
+    def test_get_adjustment_respects_absolute_bound(self, detector):
+        assert detector.get_adjustment(current_ki=900.0) * 900.0 == pytest.approx(1000.0)
 
     def test_get_adjustment_full_multiplier_when_below_cap(self, detector):
         """Test that full multiplier is returned when ratio is well below cap."""
@@ -452,13 +418,8 @@ class TestPhysicsBasedKiCap:
         result = detector.get_adjustment(current_ki=0.01, physics_baseline_ki=0.01)
         assert result == pytest.approx(thresholds["ki_multiplier"], abs=0.001)
 
-    def test_apply_adjustment_uses_physics_cap(self, detector):
-        """Test that apply_adjustment uses physics-based cap and returns clamped multiplier."""
-        # current_ki=0.028, baseline=0.01 -> ratio=2.8
-        # clamped multiplier = min(1.20, 3.0/2.8) = 1.071
-        expected_multiplier = MAX_UNDERSHOOT_KI_MULTIPLIER / 2.8
-        result = detector.apply_adjustment(current_ki=0.028, physics_baseline_ki=0.01)
-        assert result == pytest.approx(expected_multiplier, abs=0.001)
+    def test_apply_adjustment_respects_absolute_bound(self, detector):
+        assert detector.apply_adjustment(current_ki=900.0) * 900.0 == pytest.approx(1000.0)
 
     def test_physics_cap_with_zero_baseline_falls_back_to_cumulative(self, detector):
         """Test that zero physics_baseline_ki falls back to cumulative tracking."""
@@ -600,25 +561,12 @@ class TestGetAdjustmentRespectsCap:
 
         assert detector.get_adjustment() == expected
 
-    def test_clamps_multiplier_near_cap(self, detector):
-        """Test that multiplier is clamped when approaching cap."""
-        # Set cumulative to 2.7 (close to cap of 3.0)
+    def test_old_ratio_does_not_reduce_the_next_step(self, detector):
         detector.cumulative_ki_multiplier = 2.7
+        assert detector.get_adjustment(current_ki=12.0) == pytest.approx(detector._thresholds["ki_multiplier"])
 
-        # Max allowed = 3.0 / 2.7 = 1.111
-        # Configured = 1.15
-        # Should return min(1.15, 1.111) = 1.111
-        multiplier = detector.get_adjustment()
-        expected = MAX_UNDERSHOOT_KI_MULTIPLIER / 2.7
-
-        assert multiplier == pytest.approx(expected, abs=0.001)
-
-    def test_clamps_multiplier_at_cap(self, detector):
-        """Test that multiplier is 1.0 when at cap."""
-        detector.cumulative_ki_multiplier = MAX_UNDERSHOOT_KI_MULTIPLIER
-
-        # Max allowed = 3.0 / 3.0 = 1.0
-        assert detector.get_adjustment() == pytest.approx(1.0, abs=0.001)
+    def test_multiplier_is_one_at_absolute_bound(self, detector):
+        assert detector.get_adjustment(current_ki=1000.0) == 1.0
 
 
 class TestApplyAdjustment:
@@ -827,16 +775,10 @@ class TestPersistentUndershootMode:
         # Should be in cooldown now
         assert detector.should_adjust_ki(cycles_completed=15) is False
 
-    def test_severe_undershoot_respects_cumulative_cap(self, detector):
-        """Test that severe undershoot still respects cumulative Ki cap."""
-        # Accumulate severe undershoot
+    def test_severe_undershoot_can_increase_past_the_former_ratio_limit(self, detector):
         detector.update(temp=16.0, setpoint=20.0, dt_seconds=3600.0, cold_tolerance=0.5)
-
-        # Set cumulative multiplier at cap
-        detector.cumulative_ki_multiplier = MAX_UNDERSHOOT_KI_MULTIPLIER
-
-        # Should NOT adjust - at cap even with severe undershoot
-        assert detector.should_adjust_ki(cycles_completed=15) is False
+        detector.cumulative_ki_multiplier = 3.0
+        assert detector.should_adjust_ki(cycles_completed=15, current_ki=10.0)
 
     def test_catch22_scenario(self, detector):
         """Test the catch-22 scenario: many cycles, persistent severe undershoot.

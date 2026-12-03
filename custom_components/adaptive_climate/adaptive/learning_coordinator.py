@@ -19,20 +19,19 @@ from ..const import (
     MIN_CYCLES_FOR_LEARNING,
     MIN_ADJUSTMENT_INTERVAL,
     MIN_ADJUSTMENT_CYCLES,
-    MAX_UNDERSHOOT_KI_MULTIPLIER,
     CONFIDENCE_INCREASE_PER_GOOD_CYCLE,
     CONVERGENCE_CONFIDENCE_HIGH,
     PIDChangeReason,
 )
 from .learning_adjustments import (
     get_last_adjustment_time_from_history,
-    get_physics_baseline_ki_from_history,
     check_convergence,
     check_rate_limit,
     compute_cycle_averages,
     apply_rules_to_gains,
 )
 from .cycle_weight import CycleOutcome
+from .cycle_analysis import cycle_performance_issues
 from .pid_rules import evaluate_pid_rules, detect_rule_conflicts, resolve_rule_conflicts
 from ..helpers.hvac_mode import mode_to_str, get_hvac_heat_mode, get_hvac_cool_mode
 
@@ -138,7 +137,7 @@ def calculate_pid_adjustment(
         return None
 
     # Check convergence — skip adjustments if system is well-tuned
-    if check_convergence(
+    if averages["complete"] and check_convergence(
         learner._convergence_thresholds,
         averages["avg_overshoot"],
         averages["avg_oscillations"],
@@ -147,17 +146,19 @@ def calculate_pid_adjustment(
         avg_inter_cycle_drift=averages["avg_inter_cycle_drift"],
         avg_settling_mae=averages["avg_settling_mae"],
         avg_undershoot=averages["avg_undershoot"],
+        rise_time_required=False,
     ):
         _LOGGER.info("Skipping PID adjustment - system has converged")
         learner._last_skip_reason = "converged"
         return None
 
-    # Evaluate applicable rules with hysteresis tracking
+    # A recovery which ran this long without arriving was at least this slow.
+    rise_time_for_rules = max(averages["avg_rise_time"] or 0.0, averages["recovery_time_lower_bound"] or 0.0)
     rule_results = evaluate_pid_rules(
         averages["avg_overshoot"],
         averages["avg_undershoot"],
         averages["avg_oscillations"],
-        averages["avg_rise_time"],
+        rise_time_for_rules,
         averages["avg_settling_time"],
         recent_rise_times=averages["rise_time_values"],
         recent_outdoor_temps=averages["outdoor_temp_values"],
@@ -217,15 +218,6 @@ def calculate_pid_adjustment(
     new_kd = max(PID_LIMITS["kd_min"], min(PID_LIMITS["kd_max"], new_kd))
 
     if check_auto_apply:
-        clipped = learner._validation.clip_to_drift_limit(new_kp, new_ki, new_kd)
-        if clipped != (new_kp, new_ki, new_kd):
-            _LOGGER.info(
-                "Auto-apply (%s mode): gains clipped to per-gain drift bounds",
-                mode_to_str(mode),
-            )
-        new_kp, new_ki, new_kd = clipped
-        # Absolute P gain bounds take precedence over a stale drift envelope.
-        new_kp = max(PID_LIMITS["kp_min"], min(PID_LIMITS["kp_max"], new_kp))
         if all(
             math.isclose(new, cur, rel_tol=1e-6, abs_tol=1e-9)
             for new, cur in ((new_kp, current_kp), (new_ki, current_ki), (new_kd, current_kd))
@@ -245,24 +237,8 @@ STABLE_CONFIDENCE = 0.4 * 0.8
 
 
 def cycle_failures(learner: AdaptiveLearner, metrics: CycleMetrics, confidence: float) -> list[str]:
-    """Return the causes a heating cycle failed on at ``confidence``; an empty list is a good cycle."""
-    thresholds = learner._convergence_thresholds
-    is_recovery = metrics.starting_delta is not None and learner._weight_calculator.is_recovery_cycle(
-        metrics.starting_delta, confidence >= STABLE_CONFIDENCE
-    )
-    failed: list[str] = []
-    if metrics.undershoot is not None and metrics.undershoot > thresholds.get("undershoot_max", 0.2):
-        failed.append("undershoot")
-    if metrics.overshoot is not None and metrics.overshoot > thresholds["overshoot_max"]:
-        failed.append("overshoot")
-    if metrics.settling_time is not None and metrics.settling_time > thresholds["settling_time_max"]:
-        failed.append("settling")
-    if metrics.oscillations > thresholds["oscillations_max"]:
-        failed.append("oscillation")
-    # Recovery cycles are judged by undershoot: floors often end the cycle before rise_time is measured
-    if not is_recovery and metrics.rise_time is not None and metrics.rise_time > thresholds["rise_time_max"]:
-        failed.append("rise_time")
-    return failed
+    """Return the measured failures or missing evidence for a cycle."""
+    return cycle_performance_issues(metrics, learner._convergence_thresholds, learner._heating_type)
 
 
 def update_convergence_confidence(learner: AdaptiveLearner, metrics: CycleMetrics, mode: HVACMode = None) -> None:
@@ -281,6 +257,9 @@ def update_convergence_confidence(learner: AdaptiveLearner, metrics: CycleMetric
 
     # Confidence lost to poor cycles or decay frees the matching maintenance allowance again
     learner._contribution_tracker.clamp_maintenance_contribution(current_confidence, mode)
+
+    if metrics.is_disturbed:
+        return
 
     failed = cycle_failures(learner, metrics, current_confidence)
     overshoot_too_high = "overshoot" in failed
@@ -309,7 +288,9 @@ def update_convergence_confidence(learner: AdaptiveLearner, metrics: CycleMetric
             outdoor_temp=metrics.outdoor_temp_avg,
             is_night_setback_recovery=False,
         )
-        if learner._weight_calculator.is_recovery_cycle(metrics.starting_delta, is_stable_for_weight):
+        if is_good_cycle and learner._weight_calculator.is_recovery_cycle(
+            metrics.starting_delta, is_stable_for_weight
+        ):
             learner._contribution_tracker.add_recovery_cycle(mode)
 
     if is_good_cycle:
@@ -380,9 +361,6 @@ def check_undershoot_adjustment(
 ) -> float | None:
     """Check if Ki needs boosting for persistent undershoot (real-time + cycle modes).
 
-    The 3x cap is measured against ``physics_ki`` (physics computed now) and, when the
-    gain history still holds one, the last physics init/reset Ki; the lower wins.
-
     Returns the new Ki if an adjustment was applied, or None otherwise.
     """
     # A boost during validation would make rollback (history[-2]) restore the auto-applied gains
@@ -390,7 +368,6 @@ def check_undershoot_adjustment(
         return None
 
     last_boost_utc = None
-    history_ki: float | None = None
     if pid_history:
         undershoot_utc = get_last_adjustment_time_from_history(pid_history, PIDChangeReason.UNDERSHOOT_BOOST.value)
         chronic_utc = get_last_adjustment_time_from_history(pid_history, "chronic_approach_ki_boost")
@@ -398,16 +375,10 @@ def check_undershoot_adjustment(
             last_boost_utc = max(undershoot_utc, chronic_utc)
         else:
             last_boost_utc = undershoot_utc or chronic_utc
-        history_ki = get_physics_baseline_ki_from_history(pid_history)
-    baselines = [ki for ki in (physics_ki, history_ki) if ki is not None and ki > 0]
-    physics_baseline_ki = min(baselines) if baselines else None
-
-    if not learner._undershoot_detector.should_adjust_ki(
-        cycles_completed, last_boost_utc, current_ki, physics_baseline_ki
-    ):
+    if not learner._undershoot_detector.should_adjust_ki(cycles_completed, last_boost_utc, current_ki):
         return None
 
-    multiplier = learner._undershoot_detector.apply_adjustment(current_ki, physics_baseline_ki)
+    multiplier = learner._undershoot_detector.apply_adjustment(current_ki)
     new_ki = current_ki * multiplier
 
     _LOGGER.info(
@@ -497,8 +468,8 @@ def apply_restored_state(learner: AdaptiveLearner, data: dict[str, Any]) -> None
         learner._undershoot_detector.thermal_debt = undershoot_state.get("thermal_debt", 0.0)
         learner._undershoot_detector._consecutive_failures = undershoot_state.get("consecutive_failures", 0)
         raw_cumulative = float(undershoot_state.get("cumulative_ki_multiplier", 1.0))
-        learner._undershoot_detector.cumulative_ki_multiplier = min(
-            MAX_UNDERSHOOT_KI_MULTIPLIER, max(1.0, raw_cumulative)
+        learner._undershoot_detector.cumulative_ki_multiplier = (
+            max(1.0, raw_cumulative) if math.isfinite(raw_cumulative) else 1.0
         )
         last_adj_raw = undershoot_state.get("last_adjustment_time")
         if isinstance(last_adj_raw, str):

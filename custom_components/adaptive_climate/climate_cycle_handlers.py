@@ -162,8 +162,8 @@ class ClimateCycleHandlersMixin:
                     "notification_id": f"adaptive_climate_rollback_{self._zone_id}",
                     "title": f"⚠️ PID Rolled Back: {self._name}",
                     "message": (
-                        "The auto-applied PID values caused performance degradation "
-                        "(>30% worse overshoot). The system has automatically rolled "
+                        "Measured comfort performance degraded or could not be verified. "
+                        "The system has automatically rolled "
                         "back to the previous configuration.\n\n"
                         "Learning will continue and may recommend new values "
                         "when confidence improves."

@@ -329,7 +329,7 @@ class TestPIDController:
         assert changed1 is True
         assert pid.proportional == pytest.approx(10.0)
         assert pid.derivative == pytest.approx(0.0)
-        assert pid.integral == pytest.approx(5.0)
+        assert pid.integral == pytest.approx(previous_output - pid.proportional)
         assert output1 == pytest.approx(previous_output)
 
         # Second call at the same error retains P and accumulates I.
@@ -1068,85 +1068,32 @@ class TestWindCompensationPhysics:
 class TestPIDDerivativeTimingProtection:
     """Test PID derivative spike prevention via timing threshold."""
 
-    def test_tiny_dt_freezes_integral_and_derivative(self):
-        """Test that tiny dt (< 5s) freezes I and D to prevent spikes."""
-        # Create PID controller with known parameters
-        # Use larger out_min to avoid clamping issues in test
-        pid = PID(kp=10, ki=1.0, kd=50, out_min=-50, out_max=100)
+    def test_short_calls_produce_the_same_integral_as_long_calls(self):
+        for step in (0.5, 1, 2, 4, 5, 10, 60):
+            pid = PID(kp=1, ki=12, kd=0, out_min=0, out_max=100)
+            pid.calc(19, 20, 0, None)
+            for i in range(1, int(360 / step) + 1):
+                pid.calc(19, 20, i * step, (i - 1) * step)
+            assert pid.integral == pytest.approx(1.2)
 
-        # First call: establish baseline with normal dt (30s)
-        output1, _ = pid.calc(input_val=20.0, set_point=22.0, input_time=0.0, last_input_time=None)
+    def test_derivative_keeps_short_sample_displacement(self):
+        pid = PID(kp=1, ki=0, kd=0.1, out_min=-100, out_max=100, derivative_filter_alpha=1)
+        pid.calc(19, 20, 0, None)
+        pid.calc(19.01, 20, 4, 0)
+        assert pid.derivative == 0
+        pid.calc(19.02, 20, 8, 4)
+        assert pid.derivative == pytest.approx(-0.1 * 0.02 * 3600 / 8)
 
-        # Second call: normal dt (30s) - I and D should update
-        output2, _ = pid.calc(input_val=20.1, set_point=22.0, input_time=30.0, last_input_time=0.0)
-        integral_after_normal = pid.integral
-        derivative_after_normal = pid.derivative
-
-        # Verify I and D were updated (not zero)
-        assert integral_after_normal > 0
-        assert derivative_after_normal != 0
-
-        # Third call: tiny dt (0.05s) - I and D should freeze
-        output3, _ = pid.calc(input_val=20.2, set_point=22.0, input_time=30.05, last_input_time=30.0)
-
-        # Integral and derivative should be frozen (unchanged)
-        assert pid.integral == integral_after_normal
-        assert pid.derivative == derivative_after_normal
-
-    def test_boundary_conditions(self):
-        """Test boundary conditions around 5s threshold."""
-        # Use wider output range and smaller gains to avoid saturation
-        pid = PID(kp=2, ki=0.1, kd=5, out_min=-50, out_max=100)
-
-        # First call: establish baseline
-        pid.calc(input_val=20.0, set_point=22.0, input_time=0.0, last_input_time=None)
-
-        # Second call: dt = 30s (normal update)
-        output2, _ = pid.calc(input_val=20.1, set_point=22.0, input_time=30.0, last_input_time=0.0)
-        baseline_integral = pid.integral
-        baseline_derivative = pid.derivative
-
-        # dt = 4.5s (below threshold) - should freeze
-        pid.calc(input_val=20.2, set_point=22.0, input_time=34.5, last_input_time=30.0)
-        assert pid.integral == baseline_integral  # Frozen
-        assert pid.derivative == baseline_derivative  # Frozen
-
-        # dt = 5.0s (exactly at threshold) - should update
-        pid.calc(input_val=20.3, set_point=22.0, input_time=39.5, last_input_time=34.5)
-        assert pid.integral > baseline_integral  # Updated
-
-        # dt = 7.5s (above threshold) - should update
-        # Use a larger dt to ensure integral accumulates
-        new_baseline = pid.integral
-        pid.calc(input_val=20.4, set_point=22.0, input_time=47.0, last_input_time=39.5)
-        assert pid.integral > new_baseline  # Updated
-
-    def test_rapid_calls_sequence(self):
-        """Test rapid call sequence: sensor → external → periodic.
-
-        Only the first (sensor) call with normal dt should update I&D.
-        """
-        pid = PID(kp=10, ki=1.0, kd=50, out_min=0, out_max=100)
-
-        # First call: establish baseline
-        pid.calc(input_val=20.0, set_point=22.0, input_time=0.0, last_input_time=None)
-
-        # Sensor update: dt = 30s (normal) - should update I and D
-        pid.calc(input_val=20.1, set_point=22.0, input_time=30.0, last_input_time=0.0)
-        integral_after_sensor = pid.integral
-        derivative_after_sensor = pid.derivative
-        assert integral_after_sensor > 0
-        assert derivative_after_sensor != 0
-
-        # External sensor update: dt = 0.1s (tiny) - should freeze I and D
-        pid.calc(input_val=20.1, set_point=22.0, input_time=30.1, last_input_time=30.0)
-        assert pid.integral == integral_after_sensor
-        assert pid.derivative == derivative_after_sensor
-
-        # Periodic control loop: dt = 0.1s (tiny) - should freeze I and D
-        pid.calc(input_val=20.1, set_point=22.0, input_time=30.2, last_input_time=30.1)
-        assert pid.integral == integral_after_sensor
-        assert pid.derivative == derivative_after_sensor
+    def test_duplicate_timestamp_keeps_displacement_without_double_integration(self):
+        pid = PID(kp=1, ki=3.6, kd=0.1, out_min=-100, out_max=100, derivative_filter_alpha=1)
+        pid.calc(19, 20, 0, None)
+        pid.calc(19, 20, 1, 0)
+        assert pid.integral == pytest.approx(0.001)
+        pid.calc(19.01, 20, 1, 1)
+        assert pid.integral == pytest.approx(0.001)
+        pid.calc(19.02, 20, 5, 1)
+        assert pid.integral == pytest.approx(0.001 + 0.004 * .98)
+        assert pid.derivative == pytest.approx(-0.1 * 0.02 * 3600 / 5)
 
     def test_normal_operation_preserved(self):
         """Test that normal operation (dt ≥ 5s) is unchanged."""
@@ -1235,8 +1182,8 @@ class TestPIDDerivativeTimingProtection:
         # Output should not have wild spike
         assert abs(pid._output - output_before) < 50  # Reasonable change
 
-    def test_proportional_term_updates_even_when_id_frozen(self):
-        """Test that proportional term updates even when I and D are frozen."""
+    def test_proportional_term_updates_when_derivative_is_held(self):
+        """Test that proportional term updates even while D is held."""
         pid = PID(kp=10, ki=1.0, kd=50, out_min=0, out_max=100)
 
         # First call
@@ -1251,7 +1198,7 @@ class TestPIDDerivativeTimingProtection:
         pid.calc(input_val=20.5, set_point=22.0, input_time=30.05, last_input_time=30.0)
 
         # I and D frozen
-        assert pid.integral == integral_before
+        assert pid.integral >= integral_before
         assert pid.derivative == derivative_before
 
         # P = Kp * error = 10 * (22.0 - 20.5) = 15.0
@@ -1477,15 +1424,11 @@ class TestPIDFeedforward:
         pid2.set_feedforward(30.0)
         output_after_ff, _ = pid2.calc(input_val=18.0, set_point=20.0, input_time=7200.0, last_input_time=3600.0)
 
-        # Now: I clamped to (100 - 0 - 30) = 70 max
-        # Output = P + I + D + E - F = 0 + 70 + 0 + 0 - 30 = 40
-        # But integral was already 100, now clamped to 70
-        # After clamp: Output = 0 + 70 + 0 + 0 - 30 = 40
-        assert output_after_ff < output_before_ff
-        assert output_after_ff == pytest.approx(40.0, abs=1.0)
+        assert pid2.integral == pytest.approx(100.0)
+        assert output_after_ff == pytest.approx(70.0)
 
     def test_pid_antiwindup_accounts_for_feedforward(self):
-        """Test integral clamping: I_max = out_max - E - F."""
+        """Test integral clamping: I_max = out_max - E + F."""
         pid = PID(kp=0, ki=100.0, kd=0, ke=0.005, out_min=0, out_max=100)
 
         # Initialize with outdoor temp - use same input as second call to get P=0
@@ -1500,13 +1443,13 @@ class TestPIDFeedforward:
         pid.calc(input_val=15.0, set_point=20.0, input_time=3600.0, last_input_time=0.0, ext_temp=5.0)
 
         # I should accumulate: Ki * error * dt_hours = 100 * 5.0 * 1.0 = 500
-        # But clamped to: out_max - E - F = 100 - 0.075 - 25 = 74.925
-        assert pid.integral == pytest.approx(74.925, abs=0.1)
+        # But clamped to: out_max - E + F = 100 - 0.075 + 25 = 124.925
+        assert pid.integral == pytest.approx(124.925, abs=0.1)
 
-        # Total output: P + I + D + E - F = 0 + 74.925 + 0 + 0.075 - 25 = 50
+        # Total output: P + I + D + E - F = 0 + 124.925 + 0 + 0.075 - 25 = 100
         # P = 0 because Kp=0
         # Final clamp to [0, 100]
-        assert pid._output == pytest.approx(50.0, abs=0.5)
+        assert pid._output == pytest.approx(100.0, abs=0.5)
 
     def test_feedforward_zero_default_behavior(self):
         """Test that zero feedforward doesn't change existing PID behavior."""

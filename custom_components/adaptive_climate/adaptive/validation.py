@@ -5,20 +5,17 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 import statistics
+import math
 import logging
 
 from homeassistant.util import dt as dt_util
 
-from .cycle_analysis import CycleMetrics
+from .cycle_analysis import CycleMetrics, recovery_needed
 
 from ..const import (
     VALIDATION_CYCLE_COUNT,
     VALIDATION_DEGRADATION_THRESHOLD,
-    MAX_AUTO_APPLIES_PER_SEASON,
-    MAX_AUTO_APPLIES_LIFETIME,
-    MAX_CUMULATIVE_DRIFT_PCT,
-    MAX_UNDERSHOOT_KI_MULTIPLIER,
-    SEASONAL_SHIFT_BLOCK_DAYS,
+    get_convergence_thresholds,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -31,13 +28,17 @@ class ValidationManager:
     Safety checks enforce limits on auto-apply frequency and cumulative drift.
     """
 
-    def __init__(self, overshoot_max: float = 0.0):
+    def __init__(self, overshoot_max: float = 0.0, heating_type: str | None = None):
         """Initialize validation manager with clean state.
 
         Args:
             overshoot_max: Heating type's acceptable overshoot; validation never fails below it.
         """
         self._overshoot_max = overshoot_max
+        self._heating_type = heating_type
+        self._thresholds = get_convergence_thresholds(heating_type)
+        self._baseline_cycles: list[CycleMetrics] = []
+        self._validation_mode_name: str | None = None
         # Validation mode state
         self._validation_mode: bool = False
         self._validation_baseline_overshoot: float | None = None
@@ -53,91 +54,84 @@ class ValidationManager:
         self._physics_baseline_ki: float | None = None
         self._physics_baseline_kd: float | None = None
 
-    def start_validation_mode(self, baseline_overshoot: float) -> None:
-        """Start validation mode after auto-applying PID changes.
-
-        Validation mode monitors the next VALIDATION_CYCLE_COUNT cycles
-        to verify the auto-applied changes don't degrade performance.
-
-        Args:
-            baseline_overshoot: Average overshoot from cycles before auto-apply,
-                               used as reference for degradation detection.
-        """
+    def start_validation_mode(
+        self,
+        baseline_overshoot: float | None,
+        *,
+        baseline_cycles: list[CycleMetrics] | None = None,
+        mode: str | None = None,
+    ) -> None:
+        """Collect fresh comfort measurements after a gain change."""
         self._validation_mode = True
         self._validation_baseline_overshoot = baseline_overshoot
+        self._baseline_cycles = [c for c in baseline_cycles or [] if not c.is_disturbed]
+        self._validation_mode_name = mode
         self._validation_cycles = []
-        _LOGGER.info(
-            "Validation mode started: monitoring next %d cycles (baseline overshoot: %.2f°C)",
-            VALIDATION_CYCLE_COUNT,
-            baseline_overshoot,
-        )
+        _LOGGER.info("PID validation started: monitoring next %d cycles", VALIDATION_CYCLE_COUNT)
 
     def add_validation_cycle(self, metrics: CycleMetrics) -> str | None:
-        """Add a cycle to validation tracking and check for completion.
-
-        Collects cycles during validation mode and evaluates performance
-        once VALIDATION_CYCLE_COUNT cycles have been recorded.
-
-        Args:
-            metrics: CycleMetrics from the completed cycle
-
-        Returns:
-            None if still collecting cycles,
-            'success' if validation passed (performance maintained or improved),
-            'rollback' if validation failed (significant degradation detected).
-        """
-        if not self._validation_mode:
+        """Return a result after five usable cycles in the mode being tuned."""
+        if not self._validation_mode or metrics.is_disturbed:
+            return None
+        if self._validation_mode_name is not None and metrics.mode != self._validation_mode_name:
             return None
 
         self._validation_cycles.append(metrics)
-        _LOGGER.debug(
-            "Validation cycle %d/%d added (overshoot: %.2f°C)",
-            len(self._validation_cycles),
-            VALIDATION_CYCLE_COUNT,
-            metrics.overshoot if metrics.overshoot is not None else 0.0,
-        )
-
-        # Still collecting cycles
         if len(self._validation_cycles) < VALIDATION_CYCLE_COUNT:
             return None
 
-        # Validation complete - calculate average overshoot
-        overshoot_values = [c.overshoot for c in self._validation_cycles if c.overshoot is not None]
-
-        if not overshoot_values:
-            _LOGGER.warning("Validation complete but no overshoot data - assuming success")
-            self._validation_mode = False
-            return "success"
-
-        avg_overshoot = statistics.mean(overshoot_values)
-        baseline = self._validation_baseline_overshoot or 0.1  # Avoid division by zero
-
-        # Calculate degradation as percentage increase from baseline
-        # Use max(baseline, 0.1) to handle very small baseline values
-        degradation_pct = (avg_overshoot - baseline) / max(baseline, 0.1)
-        # Overshoot within the heating type's normal range is not a failure, even if the baseline had none
-        limit = max(baseline * (1 + VALIDATION_DEGRADATION_THRESHOLD), self._overshoot_max)
-
-        if avg_overshoot > limit:
-            _LOGGER.warning(
-                "Validation FAILED: overshoot degraded %.1f%% "
-                "(baseline: %.2f°C, validation avg: %.2f°C, limit: %.2f°C)",
-                degradation_pct * 100,
-                baseline,
-                avg_overshoot,
-                limit,
-            )
-            self._validation_mode = False
+        failures = self._validation_failures(self._baseline_cycles, self._validation_cycles)
+        self.reset_validation_state()
+        if failures:
+            _LOGGER.warning("PID validation failed: %s", ", ".join(failures))
             return "rollback"
-
-        _LOGGER.info(
-            "Validation SUCCESS: overshoot change %.1f%% within threshold (baseline: %.2f°C, validation avg: %.2f°C)",
-            degradation_pct * 100,
-            baseline,
-            avg_overshoot,
-        )
-        self._validation_mode = False
+        _LOGGER.info("PID validation passed with measured recovery and maintenance performance")
         return "success"
+
+    def _validation_failures(
+        self, before: list[CycleMetrics], after: list[CycleMetrics]
+    ) -> list[str]:
+        failures = []
+        before_recovery = [c for c in before if recovery_needed(c, self._heating_type) is True or c.rise_time is not None]
+        after_recovery = [c for c in after if recovery_needed(c, self._heating_type) is True or c.rise_time is not None]
+        if before_recovery and not after_recovery:
+            failures.append("no comparable recovery after the change")
+        if any(c.rise_time is None or not math.isfinite(c.rise_time) for c in after_recovery):
+            failures.append("unfinished recovery")
+        if any(c.rise_time is None and recovery_needed(c, self._heating_type) is None for c in after):
+            failures.append("unknown recovery outcome")
+
+        for attr, threshold, before_group, after_group in (
+            ("overshoot", self._overshoot_max, before, after),
+            ("undershoot", self._thresholds["undershoot_max"], before, after),
+            ("settling_time", self._thresholds["settling_time_max"], before, after),
+            ("oscillations", self._thresholds["oscillations_max"], before, after),
+            ("rise_time", self._thresholds["rise_time_max"], before_recovery, after_recovery),
+        ):
+            if not after_group:
+                continue
+            measured = [getattr(c, attr) for c in after_group]
+            if any(v is None or not math.isfinite(v) for v in measured):
+                failures.append(f"missing {attr}")
+                continue
+
+            baseline = [
+                v for c in before_group if (v := getattr(c, attr)) is not None and math.isfinite(v)
+            ]
+            previous = statistics.median(baseline) if baseline else None
+            if previous is None and attr == "overshoot":
+                previous = self._validation_baseline_overshoot
+            limit = threshold
+            if previous is not None and previous > 0:
+                relative = previous * (1 + VALIDATION_DEGRADATION_THRESHOLD)
+                limit = max(threshold, relative) if attr == "overshoot" else relative
+            if statistics.median(measured) > limit:
+                failures.append(f"{attr} deteriorated")
+
+            # Severe recovery misses matter even when other cycles were short.
+            if attr == "rise_time" and max(measured) > max(threshold, limit, max(baseline, default=0.0)):
+                failures.append("slow recovery")
+        return failures
 
     def is_in_validation_mode(self) -> bool:
         """Check if currently in validation mode.
@@ -172,111 +166,14 @@ class ValidationManager:
         pid_history: list[dict[str, Any]],
         warn: bool = True,
     ) -> tuple[str, str] | None:
-        """Check if auto-apply is allowed based on safety limits.
-
-        Performs four safety checks before allowing auto-apply:
-        1. Lifetime limit: Maximum total auto-applies (prevents runaway drift)
-        2. Seasonal limit: Maximum auto-applies per 90-day season
-        3. Drift limit: Maximum cumulative drift from physics baseline
-        4. Seasonal shift block: Cooldown period after weather regime change
-
-        Args:
-            current_kp: Current proportional gain
-            current_ki: Current integral gain
-            current_kd: Current derivative gain
-            heating_auto_apply_count: Number of heating mode auto-applies
-            cooling_auto_apply_count: Number of cooling mode auto-applies
-            pid_history: List of PID snapshot dictionaries
-            warn: Log malformed history timestamps as warnings; False logs them at debug level
-
-        Returns:
-            None if all checks pass (OK to auto-apply), else (reason, message) of the first failed check;
-            reason is one of lifetime_limit, seasonal_limit, drift_limit, seasonal_shift.
-        """
-        # Check 1: Lifetime limit (combined across all modes)
-        total_auto_apply_count = heating_auto_apply_count + cooling_auto_apply_count
-        if total_auto_apply_count >= MAX_AUTO_APPLIES_LIFETIME:
-            return (
-                "lifetime_limit",
-                f"Lifetime limit reached: {total_auto_apply_count} auto-applies "
-                f"(max {MAX_AUTO_APPLIES_LIFETIME}). Manual review required.",
-            )
-
-        # Check 2: Seasonal limit (auto-applies in last 90 days)
-        now = dt_util.utcnow()
-        cutoff = now - timedelta(days=90)
-        recent_applies = []
-        for entry in pid_history:
-            if entry.get("reason") != "auto_apply":
-                continue
-            ts_raw = entry.get("timestamp")
-            if ts_raw is None:
-                # No timestamp → treat as recent (conservative)
-                recent_applies.append(entry)
-                continue
-            try:
-                ts = datetime.fromisoformat(str(ts_raw))
-                # Ensure timezone-aware for comparison with utcnow()
-                if ts.tzinfo is None:
-                    from datetime import timezone
-
-                    ts = ts.replace(tzinfo=timezone.utc)
-                if ts > cutoff:
-                    recent_applies.append(entry)
-            except (ValueError, TypeError):
-                _LOGGER.log(
-                    logging.WARNING if warn else logging.DEBUG, "Skipping malformed PID history timestamp: %r", ts_raw
-                )
-        if len(recent_applies) >= MAX_AUTO_APPLIES_PER_SEASON:
-            return (
-                "seasonal_limit",
-                f"Seasonal limit reached: {len(recent_applies)} auto-applies in last 90 days "
-                f"(max {MAX_AUTO_APPLIES_PER_SEASON}).",
-            )
-
-        # Check 3: Drift limit (cumulative drift from physics baseline)
-        # Use the same asymmetric envelope for gating and clipping. The
-        # undershoot path already permits Ki up to MAX_UNDERSHOOT_KI_MULTIPLIER
-        # times baseline; a valid undershoot adjustment must not lock out tuning.
-        for name, value, base, lower, upper in self._gain_envelopes(current_kp, current_ki, current_kd):
-            if base is None or base <= 0:
-                continue
-            ratio = round(value / base, 6)
-            if ratio < lower or ratio > upper:
-                drift_pct = abs(ratio - 1.0) * 100
-                return (
-                    "drift_limit",
-                    f"Cumulative drift limit exceeded: {drift_pct:.1f}% drift from physics baseline "
-                    f"for {name} (allowed {lower:.2f}–{upper:.2f}x). Consider reset_pid_to_physics service.",
-                )
-
-        # Check 4: Seasonal shift block (cooldown after weather regime change)
-        if self._last_seasonal_shift is not None:
-            days_since_shift = (now - self._last_seasonal_shift).total_seconds() / 86400
-            if days_since_shift < SEASONAL_SHIFT_BLOCK_DAYS:
-                days_remaining = SEASONAL_SHIFT_BLOCK_DAYS - days_since_shift
-                return (
-                    "seasonal_shift",
-                    f"Seasonal shift block active: {days_remaining:.1f} days remaining "
-                    f"(of {SEASONAL_SHIFT_BLOCK_DAYS} day cooldown after weather regime change).",
-                )
-
-        # All checks passed
+        """Reject invalid gains; time, adjustment count and baseline drift are diagnostic."""
+        if not all(math.isfinite(gain) and gain >= 0 for gain in (current_kp, current_ki, current_kd)):
+            return "invalid_gains", "Current PID gains must be finite and nonnegative."
         return None
 
     def record_seasonal_shift(self) -> None:
-        """Record that a seasonal shift has occurred.
-
-        Sets the last_seasonal_shift timestamp to now, which starts
-        the SEASONAL_SHIFT_BLOCK_DAYS cooldown period for auto-apply.
-        This prevents auto-applying PID changes during weather regime transitions
-        when system behavior may be unstable.
-        """
+        """Record the weather regime change for diagnostics."""
         self._last_seasonal_shift = dt_util.utcnow()
-        _LOGGER.warning(
-            "Seasonal shift recorded - auto-apply blocked for next %d days",
-            SEASONAL_SHIFT_BLOCK_DAYS,
-        )
 
     def check_performance_degradation(
         self,
@@ -391,25 +288,6 @@ class ValidationManager:
             kd,
         )
 
-    def _gain_envelopes(self, kp: float, ki: float, kd: float):
-        """Single source of truth for the drift gate and proposed gain clipping."""
-        limit = MAX_CUMULATIVE_DRIFT_PCT / 100.0
-        return (
-            ("Kp", kp, self._physics_baseline_kp, 1 - limit, 1 + limit),
-            ("Ki", ki, self._physics_baseline_ki, 1 - limit, MAX_UNDERSHOOT_KI_MULTIPLIER),
-            ("Kd", kd, self._physics_baseline_kd, 1 - limit, 1 + limit),
-        )
-
-    def clip_to_drift_limit(self, kp: float, ki: float, kd: float) -> tuple[float, float, float]:
-        """Clip proposed gains to the same per-gain envelope used by the gate."""
-        def clip(value: float, base: float | None, lower: float, upper: float) -> float:
-            if base is None or base <= 0:
-                return value
-            return min(max(value, base * lower), base * upper)
-
-        p, i, d = (clip(value, base, lower, upper) for _, value, base, lower, upper in self._gain_envelopes(kp, ki, kd))
-        return p, i, d
-
     def calculate_drift_from_baseline(
         self,
         current_kp: float,
@@ -465,4 +343,7 @@ class ValidationManager:
         Called when clearing history or resetting the learner.
         """
         self._validation_mode = False
+        self._validation_mode_name = None
+        self._validation_baseline_overshoot = None
+        self._baseline_cycles = []
         self._validation_cycles = []

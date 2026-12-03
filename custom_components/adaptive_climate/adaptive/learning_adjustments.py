@@ -7,6 +7,7 @@ making them independently testable and reusable by LearningCoordinator.
 from __future__ import annotations
 
 import statistics
+import math
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 import logging
@@ -17,8 +18,10 @@ from ..const import (
     CLAMPED_OVERSHOOT_MULTIPLIER,
     DEFAULT_CLAMPED_OVERSHOOT_MULTIPLIER,
     MIN_CONVERGENCE_CYCLES_FOR_KE,
+    get_convergence_thresholds,
 )
 from .robust_stats import robust_average
+from .cycle_analysis import cycle_performance_issues, recovery_needed
 
 if TYPE_CHECKING:
     from .cycle_analysis import CycleMetrics
@@ -95,10 +98,12 @@ def check_convergence(
     avg_overshoot: float,
     avg_oscillations: float,
     avg_settling_time: float,
-    avg_rise_time: float,
+    avg_rise_time: float | None,
     avg_inter_cycle_drift: float = 0.0,
     avg_settling_mae: float = 0.0,
     avg_undershoot: float = 0.0,
+    *,
+    rise_time_required: bool = True,
 ) -> bool:
     """Check if the system has converged (all metrics within acceptable bounds).
 
@@ -119,7 +124,7 @@ def check_convergence(
         avg_overshoot <= convergence_thresholds["overshoot_max"]
         and avg_oscillations <= convergence_thresholds["oscillations_max"]
         and avg_settling_time <= convergence_thresholds["settling_time_max"]
-        and avg_rise_time <= convergence_thresholds["rise_time_max"]
+        and (not rise_time_required if avg_rise_time is None else avg_rise_time <= convergence_thresholds["rise_time_max"])
         and abs(avg_inter_cycle_drift) <= convergence_thresholds.get("inter_cycle_drift_max", 0.3)
         and avg_settling_mae <= convergence_thresholds.get("settling_mae_max", 0.3)
         and avg_undershoot <= convergence_thresholds.get("undershoot_max", 0.2)
@@ -128,7 +133,7 @@ def check_convergence(
     if is_converged:
         _LOGGER.info(
             "PID convergence detected - system tuned: "
-            "overshoot=%.2f°C, oscillations=%.1f, settling=%.1fmin, rise=%.1fmin, "
+            "overshoot=%.2f°C, oscillations=%.1f, settling=%.1fmin, rise=%s min, "
             "inter_cycle_drift=%.2f°C, settling_mae=%.2f°C, undershoot=%.2f°C",
             avg_overshoot,
             avg_oscillations,
@@ -295,14 +300,29 @@ def compute_cycle_averages(
     if oscillation_outliers:
         _LOGGER.debug("Removed %d oscillation outliers", len(oscillation_outliers))
 
-    rise_time_values = [c.rise_time for c in recent_cycles if c.rise_time is not None]
-    avg_rise_time = 0.0
+    rise_time_values = [c.rise_time for c in recent_cycles if c.rise_time is not None and math.isfinite(c.rise_time)]
+    incomplete = [
+        c for c in recent_cycles if c.rise_time is None and recovery_needed(c, heating_type) is True
+    ]
+    lower_bounds = [
+        c.observed_rise_minutes for c in incomplete if c.observed_rise_minutes is not None
+    ]
+    avg_rise_time = None
     if rise_time_values:
         avg_rise_time, rise_outliers = robust_average(rise_time_values)
         if rise_outliers:
             _LOGGER.debug("Removed %d rise_time outliers", len(rise_outliers))
 
-    outdoor_temp_values = [c.outdoor_temp_avg for c in recent_cycles if c.outdoor_temp_avg is not None]
+    paired_cycles = [
+        c for c in recent_cycles
+        if c.outdoor_temp_avg is not None and c.rise_time is not None and math.isfinite(c.rise_time)
+    ]
+    outdoor_temp_values = [c.outdoor_temp_avg for c in paired_cycles]
+    convergence_thresholds = get_convergence_thresholds(heating_type)
+    complete = all(not any(
+        issue.startswith("missing_") or issue in ("unfinished_recovery", "rise_time")
+        for issue in cycle_performance_issues(c, convergence_thresholds, heating_type)
+    ) for c in recent_cycles)
 
     decay_values = [c.decay_contribution for c in recent_cycles if c.decay_contribution is not None]
     avg_decay_contribution = statistics.mean(decay_values) if decay_values else None
@@ -320,7 +340,7 @@ def compute_cycle_averages(
 
     _LOGGER.debug(
         "Learning evaluation using %d cycles: avg_overshoot=%.3f, avg_undershoot=%.3f, "
-        "avg_oscillations=%.1f, avg_settling_time=%.1f, avg_rise_time=%.1f, "
+        "avg_oscillations=%.1f, avg_settling_time=%.1f, avg_rise_time=%s, "
         "avg_inter_cycle_drift=%.3f, avg_settling_mae=%.3f, avg_decay=%.3f",
         len(recent_cycles),
         avg_overshoot,
@@ -344,7 +364,9 @@ def compute_cycle_averages(
         "avg_decay_contribution": avg_decay_contribution,
         "avg_integral_at_tolerance": avg_integral_at_tolerance,
         "outdoor_temp_values": outdoor_temp_values,
-        "rise_time_values": rise_time_values,
+        "rise_time_values": [c.rise_time for c in paired_cycles],
+        "recovery_time_lower_bound": max(lower_bounds, default=None),
+        "complete": complete,
         "recent_cycles_count": len(recent_cycles),
     }
 
@@ -412,19 +434,8 @@ def update_convergence_tracking(learner: Any, metrics: CycleMetrics) -> bool:
     Returns:
         True if PID is now converged for Ke learning, False otherwise.
     """
-    overshoot = metrics.overshoot if metrics.overshoot is not None else 0.0
-    undershoot = metrics.undershoot if metrics.undershoot is not None else 0.0
-    oscillations = metrics.oscillations
-    settling_time = metrics.settling_time if metrics.settling_time is not None else 0.0
-    rise_time = metrics.rise_time if metrics.rise_time is not None else 0.0
-
-    thresholds = learner._convergence_thresholds
-    is_cycle_converged = (
-        overshoot <= thresholds["overshoot_max"]
-        and undershoot <= thresholds.get("undershoot_max", 0.2)
-        and oscillations <= thresholds["oscillations_max"]
-        and settling_time <= thresholds["settling_time_max"]
-        and rise_time <= thresholds["rise_time_max"]
+    is_cycle_converged = not metrics.is_disturbed and not cycle_performance_issues(
+        metrics, learner._convergence_thresholds, learner._heating_type
     )
 
     if is_cycle_converged:

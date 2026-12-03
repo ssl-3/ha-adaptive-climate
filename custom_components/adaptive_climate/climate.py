@@ -112,7 +112,7 @@ class AdaptiveThermostat(
         self._force_off_state = config.force_off_state
         self._control_interval = config.control_interval
         self._sampling_period = config.sampling_period.seconds
-        self._sensor_stall = config.sensor_stall.seconds
+        self._sensor_stall = config.sensor_stall.total_seconds()
         self._output_safety = config.output_safety
         self._hvac_mode = config.initial_hvac_mode
         self._saved_target_temp = config.target_temp or config.away_temp
@@ -442,7 +442,7 @@ class AdaptiveThermostat(
         self._hot_tolerance = heating_type_chars["hot_tolerance"]
 
         self._time_changed = time.monotonic()
-        self._last_sensor_update = time.monotonic()
+        self._last_sensor_update = float("-inf")
         self._last_ext_sensor_update = time.monotonic()
         self._last_control_time = time.monotonic()
         _LOGGER.info(

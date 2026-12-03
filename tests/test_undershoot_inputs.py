@@ -122,19 +122,16 @@ class TestEffectiveTarget:
         assert learner.undershoot_detector.thermal_debt == 0.0
 
     @pytest.mark.asyncio
-    async def test_fresh_physics_ki_caps_the_boost(self):
+    async def test_absolute_ki_bound_applies_in_control_loop(self):
         learner = AdaptiveLearner(heating_type=FLOOR)
         learner.undershoot_detector.time_below_target = 5 * HOUR
         t = thermostat(learner, current=19.0, base=21.0, effective=21.0)
-        t._pid_controller.ki = 3.0
-        physics = {"calculate_physics_gains": lambda _: (2.0, 50.0, 1.0, 10.0)}
-        with patch.dict(control_mixin()._async_control_heating.__globals__, physics):
-            await run_loop(t)
-            t._gains_manager.set_gains.assert_not_called()
-
-            t._pid_controller.ki = 2.0
-            await run_loop(t)
-        assert t._gains_manager.set_gains.call_args.kwargs["ki"] == pytest.approx(2.4)
+        t._pid_controller.ki = 1000.0
+        await run_loop(t)
+        t._gains_manager.set_gains.assert_not_called()
+        t._pid_controller.ki = 900.0
+        await run_loop(t)
+        assert t._gains_manager.set_gains.call_args.kwargs["ki"] == pytest.approx(1000.0)
 
     @pytest.mark.asyncio
     async def test_physics_error_still_actuates_with_the_cumulative_cap(self):
@@ -238,24 +235,23 @@ class TestKiCap:
         learner.undershoot_detector.time_below_target = 5 * HOUR
         return learner
 
-    def test_holds_at_3x_fresh_physics_without_a_history_entry(self):
-        history = [{"reason": "undershoot_ki_boost", "ki": 2.5, "timestamp": "2026-01-01T00:00:00+00:00"}]
-        assert self.boosting_learner().check_undershoot_adjustment(0, 6.0, history) is not None
-        assert self.boosting_learner().check_undershoot_adjustment(0, 6.0, history, physics_ki=2.0) is None
-
-    def test_clamps_the_last_step_to_3x_fresh_physics(self):
-        new_ki = self.boosting_learner().check_undershoot_adjustment(0, 5.5, [], physics_ki=2.0)
-        assert new_ki == pytest.approx(6.0)
-
-    def test_lower_of_fresh_and_history_physics_wins(self):
-        history = [{"reason": "physics_init", "ki": 1.0, "timestamp": "2026-01-01T00:00:00+00:00"}]
-        assert self.boosting_learner().check_undershoot_adjustment(0, 3.0, history, physics_ki=2.0) is None
-
-    def test_cumulative_gate_still_applies_with_physics(self):
+    def test_boost_can_cross_three_times_initial_ki(self):
         learner = self.boosting_learner()
-        learner.undershoot_detector.cumulative_ki_multiplier = 2.9
-        new_ki = learner.check_undershoot_adjustment(0, 2.0, [], physics_ki=2.0)
-        assert new_ki == pytest.approx(2.0 * 3.0 / 2.9)
+        assert learner.check_undershoot_adjustment(0, 6.0, [], physics_ki=2.0) == pytest.approx(7.2)
+
+    def test_boost_clamps_to_absolute_ki_bound(self):
+        learner = self.boosting_learner()
+        assert learner.check_undershoot_adjustment(0, 950.0, [], physics_ki=2.0) == pytest.approx(1000.0)
+
+    def test_a_physics_snapshot_does_not_cap_the_boost(self):
+        learner = self.boosting_learner()
+        history = [{"reason": "physics_init", "ki": 1.0, "timestamp": "2026-01-01T00:00:00+00:00"}]
+        assert learner.check_undershoot_adjustment(0, 3.0, history, physics_ki=2.0) == pytest.approx(3.6)
+
+    def test_cumulative_history_is_not_a_cap(self):
+        learner = self.boosting_learner()
+        learner.undershoot_detector.cumulative_ki_multiplier = 4.0
+        assert learner.check_undershoot_adjustment(0, 2.0, [], physics_ki=2.0) == pytest.approx(2.4)
 
 
 def test_saturated_cycles_skip_cycle_mode_too():

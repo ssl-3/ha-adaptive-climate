@@ -1132,24 +1132,23 @@ class TestWeightedCycleLearning:
         assert learner.get_consecutive_converged_cycles() == 5
         assert learner.is_pid_converged_for_ke()
 
-    def test_convergence_tracking_handles_none_undershoot(self):
-        """Test that update_convergence_tracking() handles None undershoot (no undershoot detected)."""
+    def test_missing_undershoot_does_not_increase_convergence(self):
+        """Test that update_convergence_tracking() handles None undershoot."""
         learner = AdaptiveLearner()
 
-        # Add cycles with None undershoot (should be treated as acceptable)
+        # Add cycles with None undershoot
         for _ in range(5):
             metrics = CycleMetrics(
                 overshoot=0.1,  # Below 0.2 threshold
-                undershoot=None,  # None means no undershoot detected
+                undershoot=None,
                 oscillations=0,  # Below 1 threshold
                 settling_time=30,  # Below 60 threshold
                 rise_time=20,  # Below 45 threshold
             )
             learner.update_convergence_tracking(metrics)
 
-        # Should have 5 consecutive converged cycles (None undershoot is acceptable)
-        assert learner.get_consecutive_converged_cycles() == 5
-        assert learner.is_pid_converged_for_ke()
+        assert learner.get_consecutive_converged_cycles() == 0
+        assert not learner.is_pid_converged_for_ke()
 
 
 class TestConvergenceConfidence:
@@ -1248,15 +1247,14 @@ class TestConvergenceConfidence:
         # Should increase confidence
         assert learner._convergence_confidence > 0.5
 
-    def test_convergence_confidence_handles_none_undershoot(self):
-        """Test that confidence logic handles None undershoot (treated as good)."""
+    def test_missing_undershoot_does_not_earn_confidence(self):
+        """Test that confidence logic handles None undershoot."""
         learner = AdaptiveLearner()
         initial_confidence = learner._convergence_confidence
 
-        # Good cycle with None undershoot (acceptable)
         metrics = CycleMetrics(
             overshoot=0.1,  # < 0.2 threshold
-            undershoot=None,  # None should be treated as OK
+            undershoot=None,
             oscillations=0,  # < 1 threshold
             settling_time=30,  # < 60 threshold
             rise_time=20,  # < 45 threshold
@@ -1264,8 +1262,7 @@ class TestConvergenceConfidence:
 
         learner.update_convergence_confidence(metrics)
 
-        # Confidence should increase (None undershoot is acceptable)
-        assert learner._convergence_confidence > initial_confidence
+        assert learner._convergence_confidence <= initial_confidence
 
 
 # Test marker for rule conflict module
@@ -4201,6 +4198,7 @@ class TestModeSpecificCycleHistories:
         # Good heating cycle
         good_metrics = CycleMetrics(
             overshoot=0.15,
+            undershoot=0.0,
             oscillations=0,
             settling_time=25.0,
             rise_time=20.0,
@@ -4541,42 +4539,13 @@ class TestRecoveryCycleRiseTimeRelaxation:
     Maintenance cycles keep existing behavior (rise_time=None is acceptable).
     """
 
-    def test_recovery_cycle_accepted_with_slow_rise_time(self):
-        """Recovery cycle with slow rise_time (exceeding rise_time_max) should count as good.
-
-        After the impl change: rise_time is not None → good cycle for recovery.
-        Before the change: rise_time is not None and rise_time <= rise_time_max → poor cycle.
-
-        This test FAILS until the impl change is made.
-        """
+    def test_slow_recovery_does_not_earn_confidence(self):
         from homeassistant.components.climate import HVACMode
 
-        # floor_hydronic has rise_time_max=60 and recovery threshold=0.5°C
-        learner = AdaptiveLearner(heating_type="floor_hydronic")
-        initial_confidence = learner.get_convergence_confidence(HVACMode.HEAT)
-
-        # Recovery cycle (starting_delta=2.0 >> 0.5 threshold) with slow rise_time
-        # rise_time=100 exceeds rise_time_max=60 for floor_hydronic
-        # All other metrics are within thresholds
-        cycle = CycleMetrics(
-            overshoot=0.15,  # < 0.3°C threshold for floor_hydronic
-            undershoot=0.0,
-            oscillations=0,
-            settling_time=30,  # < 90 min threshold for floor_hydronic
-            rise_time=100,  # Exceeds rise_time_max=60 for floor_hydronic
-            settling_mae=0.2,  # < 0.3°C threshold
-            inter_cycle_drift=0.1,  # < 0.3°C threshold
-            starting_delta=2.0,  # Recovery cycle (>> 0.5°C threshold)
-        )
-
+        learner = AdaptiveLearner(heating_type='floor_hydronic')
+        cycle = CycleMetrics(overshoot=0.15, undershoot=0.0, settling_time=30, rise_time=100, starting_delta=2.0)
         learner.update_convergence_confidence(cycle, HVACMode.HEAT)
-
-        new_confidence = learner.get_convergence_confidence(HVACMode.HEAT)
-        # After impl change: recovery cycle reaching target should be good regardless of speed
-        assert new_confidence > initial_confidence, (
-            "Recovery cycle that reached target (rise_time is not None) should increase confidence, "
-            "even if rise_time exceeds rise_time_max"
-        )
+        assert learner.get_convergence_confidence(HVACMode.HEAT) == 0.0
 
     def test_recovery_cycle_without_rise_time_rejected_when_still_far_below(self):
         """Recovery cycle with rise_time=None and undershoot above the limit is a poor cycle."""
@@ -4675,10 +4644,10 @@ class TestCycleLimitFloatNoise:
         learner = AdaptiveLearner(heating_type="floor_hydronic")
         gap = calculate_undershoot(self._history(20.7, 20.7), 21.0)
         cycle = CycleMetrics(
-            overshoot=None,
+            overshoot=0.0,
             undershoot=gap,
             oscillations=0,
-            settling_time=None,
+            settling_time=5,
             rise_time=None,
             starting_delta=round(21.0 - 20.7, 6),
         )

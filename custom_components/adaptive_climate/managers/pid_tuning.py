@@ -14,6 +14,7 @@ from ..adaptive.commissioning import commissioning_kp
 from ..protocols import PIDTuningManagerState
 from .. import const
 from ..const import VALIDATION_CYCLE_COUNT, PIDChangeReason
+from ..helpers.hvac_mode import get_hvac_cool_mode
 
 if TYPE_CHECKING:
     from homeassistant.components.climate import HVACMode
@@ -280,7 +281,7 @@ class PIDTuningManager:
         """Automatically apply adaptive PID values with safety checks.
 
         Unlike async_apply_adaptive_pid(), this method:
-        - Checks all safety limits (lifetime, seasonal, drift, cooldown)
+        - Requires a fresh set of cycles and one trial at a time
         - Uses heating-type-specific cycle and cooldown thresholds, not learning status
         - Keeps the PID integral and clears only this mode's learning history
         - Enters validation mode after applying
@@ -315,11 +316,12 @@ class PIDTuningManager:
                 "recommendation": None,
             }
 
-        # Calculate baseline overshoot from recent cycles
-        cycle_history = adaptive_learner.cycle_history
-        recent_cycles = cycle_history[-6:] if len(cycle_history) >= 6 else cycle_history
+        # Snapshot the same mode's performance before clearing the learning window.
+        cooling = mode == get_hvac_cool_mode()
+        history = adaptive_learner._cooling_cycle_history if cooling else adaptive_learner.cycle_history
+        recent_cycles = [c for c in history[-6:] if not c.is_disturbed]
         overshoot_values = [c.overshoot for c in recent_cycles if c.overshoot is not None]
-        baseline_overshoot = statistics.mean(overshoot_values) if overshoot_values else 0.0
+        baseline_overshoot = statistics.median(overshoot_values) if overshoot_values else None
 
         # Calculate recommendation with auto-apply safety checks
         recommendation = adaptive_learner.calculate_pid_adjustment(
@@ -369,7 +371,11 @@ class PIDTuningManager:
         self._pid_controller.set_auto_apply_count(adaptive_learner.get_safety_net_auto_apply_count(mode))
 
         # Start validation mode
-        adaptive_learner.start_validation_mode(baseline_overshoot)
+        adaptive_learner.start_validation_mode(
+            baseline_overshoot,
+            baseline_cycles=recent_cycles,
+            mode="cooling" if cooling else "heating",
+        )
 
         _LOGGER.warning(
             "%s: Auto-applied adaptive PID (apply #%d): "

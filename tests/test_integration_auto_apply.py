@@ -675,130 +675,20 @@ class TestValidationFailureAndRollback:
 class TestLimitEnforcement:
     """Test auto-apply limit enforcement."""
 
-    async def test_seasonal_limit_blocks_sixth_apply(self, adaptive_learner):
-        """Test that 6th auto-apply within 90 days is blocked.
+    async def test_seasonal_limit_does_not_block_sixth_apply(self, adaptive_learner):
+        now = datetime.now().isoformat()
+        history = [{"reason": "auto_apply", "timestamp": now}] * 6
+        assert adaptive_learner._validation.auto_apply_limit(95.0, 0.011, 2, 6, 0, history) is None
 
-        PRD Story 9.4 Steps:
-        1. Trigger 5 successful auto-applies within 90 days
-        2. Build confidence to 80% for 6th attempt
-        3. Attempt 6th auto-apply, verify blocked
-        4. Verify calculate_pid_adjustment returns None
-        5. Verify log warning contains 'Seasonal limit reached'
-
-        NOTE: Seasonal limit checking now requires actual PID history from PIDGainsManager.
-        Since AdaptiveLearner no longer maintains history, we test via lifetime limit instead.
-        Full seasonal limit testing is in test_pid_gains_manager.py integration tests.
-        """
-        # Set lifetime auto-apply count to 20 (at limit)
-        now = datetime(2024, 1, 15, 12, 0, 0)
-        _set_test_time(now)
-        adaptive_learner._heating_auto_apply_count = 20  # At lifetime limit
-
-        # Build confidence for attempt
-        adaptive_learner._convergence_confidence = 0.80
-
-        # Verify lifetime limit blocks auto-apply
-        result = adaptive_learner.check_auto_apply_limits(95.0, 0.011, 48.0)
-
-        assert result is not None
-        assert "Lifetime limit reached" in result
-
-        # Verify calculate_pid_adjustment returns None when limit reached
-        adjustment = adaptive_learner.calculate_pid_adjustment(
-            current_kp=95.0,
-            current_ki=0.011,
-            current_kd=48.0,
-            check_auto_apply=True,
-        )
-
-        assert adjustment is None, "calculate_pid_adjustment should return None when limit reached"
-
-    async def test_drift_limit_blocks_apply(self, adaptive_learner):
-        """Test that >50% cumulative drift blocks auto-apply.
-
-        PRD Story 9.4 Steps:
-        1. Set physics baseline
-        2. Simulate 3 auto-applies creating 55% cumulative drift
-        3. Attempt next auto-apply, verify blocked with drift error
-        """
-        # Step 1: Set physics baseline
-        baseline_kp, baseline_ki, baseline_kd = 100.0, 0.01, 50.0
-        adaptive_learner.set_physics_baseline(baseline_kp, baseline_ki, baseline_kd)
-
-        # Step 2: Simulate drift by testing with values that would create 55% drift
-        # Note: PID history is now managed by PIDGainsManager
-        # We test the drift calculation directly with check_auto_apply_limits
-        now = datetime(2024, 1, 15, 12, 0, 0)
-        _set_test_time(now)
-
-        # Step 3: Attempt 4th auto-apply with 55% drift (155.0), verify blocked
-        result = adaptive_learner.check_auto_apply_limits(155.0, baseline_ki, baseline_kd)
-
-        assert result is not None
-        assert "Cumulative drift limit exceeded" in result
-        assert "55.0%" in result
-
-        # Also verify via calculate_pid_adjustment with check_auto_apply=True
-        adjustment = adaptive_learner.calculate_pid_adjustment(
-            current_kp=155.0,
-            current_ki=baseline_ki,
-            current_kd=baseline_kd,
-            check_auto_apply=True,
-        )
-
-        assert adjustment is None, "calculate_pid_adjustment should return None when drift limit exceeded"
+    async def test_drift_limit_does_not_block_apply(self, adaptive_learner):
+        adaptive_learner.set_physics_baseline(100.0, 0.01, 1.0)
+        assert adaptive_learner.check_auto_apply_limits(155.0, 0.04, 2) is None
 
     @pytest.mark.asyncio
-    async def test_lifetime_limit_blocks_21st_apply(self, adaptive_learner):
-        """Test that 21st lifetime auto-apply is blocked.
-
-        PRD Story 10.4 Steps:
-        1. Set learner._auto_apply_count = 19
-        2. Trigger successful 20th auto-apply
-        3. Verify _auto_apply_count = 20
-        4. Build confidence to 80% again
-        5. Attempt 21st auto-apply
-        6. Verify check_auto_apply_limits returns 'Lifetime limit reached' error
-        7. Verify calculate_pid_adjustment returns None
-        8. Verify log warning mentions manual review required
-        """
-        # Step 1: Set _auto_apply_count to 19 (one below the limit)
-        adaptive_learner._auto_apply_count = 19
-
-        # Step 2: Trigger successful 20th auto-apply
-        # Simulate the auto-apply process (PID history now managed by PIDGainsManager)
-        adaptive_learner.clear_history()
-        adaptive_learner._heating_auto_apply_count += 1  # Simulates what async_auto_apply_adaptive_pid does
-
-        # Step 3: Verify _heating_auto_apply_count = 20
-        assert adaptive_learner._heating_auto_apply_count == 20
-        assert adaptive_learner.get_auto_apply_count() == 20
-
-        # Step 4: Build confidence to 80% again for next attempt
-        for i in range(10):
-            metrics = create_good_cycle_metrics(overshoot=0.12)
-            adaptive_learner.add_cycle_metrics(metrics)
-            adaptive_learner.update_convergence_confidence(metrics)
-        adaptive_learner._convergence_confidence = 0.80  # Ensure we hit threshold
-
-        # Step 5: Attempt 21st auto-apply
-        # Check via check_auto_apply_limits first
-        result = adaptive_learner.check_auto_apply_limits(93.0, 0.013, 46.0)
-
-        # Step 6: Verify 'Lifetime limit reached' error
-        assert result is not None, "check_auto_apply_limits should return error at lifetime limit"
-        assert "Lifetime limit reached" in result
-        assert "manual review" in result.lower()
-
-        # Step 7: Verify calculate_pid_adjustment returns None when blocked
-        adjustment = adaptive_learner.calculate_pid_adjustment(
-            current_kp=93.0,
-            current_ki=0.013,
-            current_kd=46.0,
-            check_auto_apply=True,
-        )
-
-        assert adjustment is None, "calculate_pid_adjustment should return None when lifetime limit reached"
+    async def test_lifetime_limit_does_not_block_21st_apply(self, adaptive_learner):
+        adaptive_learner._heating_auto_apply_count = 20
+        assert adaptive_learner.increment_auto_apply_count() == 21
+        assert adaptive_learner.check_auto_apply_limits(93.0, 0.013, 2) is None
 
         # Step 8: Log warning verification is implicit via the assertion on 'manual review'
         # The check_auto_apply_limits return value contains the warning message that would be logged
@@ -807,20 +697,9 @@ class TestLimitEnforcement:
 class TestSeasonalShiftBlocking:
     """Test seasonal shift blocking functionality."""
 
-    async def test_seasonal_shift_blocks_auto_apply(self, adaptive_learner):
-        """Test that seasonal shift blocks auto-apply for 7 days."""
-        # Record seasonal shift 3 days ago
-        now = datetime(2024, 1, 15, 12, 0, 0)
-        _set_test_time(now)
-        adaptive_learner._last_seasonal_shift = now - timedelta(days=3)
-
-        # Check limits - should be blocked
-        result = adaptive_learner.check_auto_apply_limits(100.0, 0.01, 50.0)
-
-        assert result is not None
-        assert "Seasonal shift block active" in result
-        # Should show ~4 days remaining
-        assert "days remaining" in result
+    async def test_seasonal_shift_does_not_block_auto_apply(self, adaptive_learner):
+        adaptive_learner._last_seasonal_shift = datetime.now()
+        assert adaptive_learner.check_auto_apply_limits(100.0, 0.01, 2) is None
 
     async def test_seasonal_shift_unblocks_after_7_days(self, adaptive_learner):
         """Test that auto-apply is unblocked after 7 days."""

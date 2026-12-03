@@ -336,7 +336,11 @@ async def async_setup_platform(hass: HomeAssistant, config: ConfigType, async_ad
     if valve_actuation_config is not None:
         valve_actuation_seconds = float(valve_actuation_config.total_seconds())
     else:
-        valve_actuation_seconds = float(const.HEATING_TYPE_VALVE_DEFAULTS.get(heating_type, 0))
+        registry = hass.data[DOMAIN].get("manifold_registry")
+        has_manifold = registry is not None and registry.get_manifold_for_zone(f"climate.{zone_id}") is not None
+        has_valve = any(entity.startswith("valve.") for entity in (heater or []))
+        valve_control = heating_type == const.HeatingType.FLOOR_HYDRONIC or has_manifold or has_valve
+        valve_actuation_seconds = float(const.HEATING_TYPE_VALVE_DEFAULTS.get(heating_type, 0)) if valve_control else 0.0
 
     # ── Build typed config (A08) ───────────────────────────────────────────────
     domain_data = hass.data.get(DOMAIN, {})

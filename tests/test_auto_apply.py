@@ -144,7 +144,8 @@ class TestValidationMode:
         # Add 5 cycles with same/better overshoot (no degradation)
         for i in range(VALIDATION_CYCLE_COUNT):
             metrics = CycleMetrics(
-                overshoot=0.15,  # Same as baseline
+                overshoot=0.15,
+                undershoot=0.0,
                 oscillations=1,
                 settling_time=30.0,
                 rise_time=10.0,
@@ -183,7 +184,7 @@ class TestValidationMode:
         learner.start_validation_mode(baseline_overshoot=0.0)
 
         for _ in range(VALIDATION_CYCLE_COUNT):
-            result = learner.add_validation_cycle(CycleMetrics(overshoot=0.2, oscillations=0, settling_time=30.0))
+            result = learner.add_validation_cycle(CycleMetrics(undershoot=0.0, starting_delta=0, overshoot=0.2, oscillations=0, settling_time=30.0))
 
         assert result == "success"
 
@@ -192,7 +193,7 @@ class TestValidationMode:
         learner.start_validation_mode(baseline_overshoot=0.0)
 
         for _ in range(VALIDATION_CYCLE_COUNT):
-            result = learner.add_validation_cycle(CycleMetrics(overshoot=0.35, oscillations=0, settling_time=30.0))
+            result = learner.add_validation_cycle(CycleMetrics(undershoot=0.0, starting_delta=0, overshoot=0.35, oscillations=0, settling_time=30.0))
 
         assert result == "rollback"
 
@@ -243,16 +244,10 @@ class TestValidationMode:
 class TestAutoApplyLimits:
     """Tests for auto-apply safety limits checking."""
 
-    def test_check_auto_apply_limits_lifetime(self):
-        """Test lifetime limit blocks auto-apply at 20."""
+    def test_check_auto_apply_limits_lifetime_does_not_block(self):
         learner = AdaptiveLearner(heating_type="convector")
-        learner._auto_apply_count = MAX_AUTO_APPLIES_LIFETIME  # 20
-
-        result = learner.check_auto_apply_limits(100.0, 0.01, 50.0)
-
-        assert result is not None
-        assert "Lifetime limit reached" in result
-        assert str(MAX_AUTO_APPLIES_LIFETIME) in result
+        learner._heating_auto_apply_count = 25
+        assert learner.check_auto_apply_limits(100.0, 0.01, 2.0) is None
 
     def test_check_auto_apply_limits_seasonal(self):
         """Test seasonal limit blocks after 5 auto-applies in 90 days.
@@ -266,34 +261,15 @@ class TestAutoApplyLimits:
         # and full integration tests. Skipping unit test since the API has changed.
         pass
 
-    def test_check_auto_apply_limits_drift(self):
-        """Test drift limit blocks when >50% drift from baseline."""
+    def test_check_auto_apply_limits_drift_does_not_block(self):
         learner = AdaptiveLearner(heating_type="convector")
-        learner.set_physics_baseline(100.0, 0.01, 50.0)
+        learner.set_physics_baseline(100.0, 0.01, 1.0)
+        assert learner.check_auto_apply_limits(160.0, 0.04, 2.0) is None
 
-        # 60% drift in Kp (100 -> 160)
-        result = learner.check_auto_apply_limits(160.0, 0.01, 50.0)
-
-        assert result is not None
-        assert "Cumulative drift limit exceeded" in result
-        assert "60.0%" in result
-
-    def test_check_auto_apply_limits_seasonal_shift(self):
-        """Test seasonal shift block after weather regime change."""
+    def test_check_auto_apply_limits_seasonal_shift_does_not_block(self):
         learner = AdaptiveLearner(heating_type="convector")
-
-        # Record seasonal shift 3 days ago
-        now = datetime.now()
-        learner._last_seasonal_shift = now - timedelta(days=3)
-
-        with patch("custom_components.adaptive_climate.adaptive.validation.dt_util") as mock_dt_util:
-            mock_dt_util.utcnow.return_value = now
-            result = learner.check_auto_apply_limits(100.0, 0.01, 50.0)
-
-            assert result is not None
-            assert "Seasonal shift block active" in result
-            # Should show approximately 4 days remaining (7 - 3)
-            assert "days remaining" in result
+        learner._last_seasonal_shift = datetime.now()
+        assert learner.check_auto_apply_limits(100.0, 0.01, 2.0) is None
 
     def test_check_auto_apply_limits_all_pass(self):
         """Test that all checks pass when within limits."""
@@ -481,19 +457,19 @@ class TestTierBasedAutoApplyGating:
         learner.start_validation_mode(0.2)
         assert self._gates(learner) == (False, None, None, None)
 
-    def test_lifetime_limit_blocks(self):
+    def test_lifetime_count_does_not_block(self):
         learner = AdaptiveLearner(heating_type=HEATING_TYPE_FLOOR_HYDRONIC)
         learner._heating_auto_apply_count = MAX_AUTO_APPLIES_LIFETIME
-        assert self._gates(learner) == (False, None, None, None)
+        assert self._gates(learner) [0] is True
 
-    def test_seasonal_shift_blocks(self):
-        """A 10°C outdoor regime change detected at the gate blocks and starts the shift cooldown."""
+    def test_seasonal_shift_is_recorded_without_blocking(self):
+        """A 10°C outdoor regime change detected at the gate is recorded without a cooldown."""
         learner = AdaptiveLearner(heating_type=HEATING_TYPE_FLOOR_HYDRONIC)
         learner._outdoor_temp_history.extend([-5.0] * 10 + [10.0] * 9)
 
-        assert self._gates(learner, outdoor_temp=10.0) == (False, None, None, None)
+        assert self._gates(learner, outdoor_temp=10.0) [0] is True
         assert learner._last_seasonal_shift is not None
-        assert self._gates(learner, outdoor_temp=10.0) == (False, None, None, None)
+        assert self._gates(learner, outdoor_temp=10.0) [0] is True
 
     def test_min_cycles_enforced_without_learning_status(self):
         """With confidence at zero, the recommendation still waits for min_cycles of history."""
@@ -571,20 +547,20 @@ class TestAutoApplyStepSize:
         assert learner._last_skip_reason == "gates_not_passed"
         assert learner.calculate_pid_adjustment(self.KP, self.KI, self.KD) is not None
 
-    def test_auto_apply_clipped_to_drift_limit(self):
-        """A proposed Ki ×4 is clipped to the shared ×3 upper bound."""
+    def test_auto_apply_can_propose_gains_beyond_physics_ratio(self):
+        """A proposed Ki ×4 can exceed the former ×3 ratio."""
         learner = self._learner()
         learner.set_physics_baseline(self.KP, self.KI, self.KD)
 
         result = learner.calculate_pid_adjustment(self.KP, self.KI * 2, self.KD, check_auto_apply=True)
 
-        assert result == {"kp": self.KP, "ki": pytest.approx(self.KI * 3), "kd": self.KD}
+        assert result == {"kp": self.KP, "ki": pytest.approx(self.KI * 4), "kd": self.KD}
 
-    def test_auto_apply_skipped_when_already_at_drift_limit(self):
+    def test_auto_apply_stops_at_absolute_gain_limit(self):
         learner = self._learner()
         learner.set_physics_baseline(self.KP, self.KI, self.KD)
 
-        assert learner.calculate_pid_adjustment(self.KP, self.KI * 3, self.KD, check_auto_apply=True) is None
+        assert learner.calculate_pid_adjustment(self.KP, 1000.0, self.KD, check_auto_apply=True) is None
         assert learner._last_skip_reason == "no_change"
 
     def test_manual_recommendation_not_clipped(self):
@@ -723,20 +699,18 @@ class TestSafetyNetFollowsLearningStatus:
         thermostat._pid_controller.set_auto_apply_count.assert_called_once_with(0)
 
 
-@pytest.mark.parametrize("ki_ratio,allowed", [(0.49, False), (0.5, True), (1.5625, True), (3.0, True), (3.01, False)])
+@pytest.mark.parametrize("ki_ratio,allowed", [(0.49, True), (0.5, True), (1.5625, True), (3.0, True), (3.01, True)])
 def test_shared_ki_envelope(ki_ratio, allowed):
     learner = AdaptiveLearner(heating_type="radiator")
     learner.set_physics_baseline(20.0, 4.0, 1.0)
     assert (learner.check_auto_apply_limits(20.0, 4.0 * ki_ratio, 1.0) is None) == allowed
 
 
-def test_gain_envelope_preserves_p_and_d_limits():
+def test_finite_gains_can_move_past_baseline_ratios():
     learner = AdaptiveLearner(heating_type="radiator")
     learner.set_physics_baseline(20.0, 4.0, 1.0)
-    assert learner._validation.clip_to_drift_limit(40.0, 16.0, 0.1) == (30.0, 12.0, 0.5)
-    assert learner.check_auto_apply_limits(31.0, 6.25, 1.0) is not None
-    assert learner.check_auto_apply_limits(20.0, 6.25, 1.51) is not None
-    assert learner.check_auto_apply_limits(20.0, 6.25, 1.0) is None
+    assert learner.check_auto_apply_limits(31.0, 16.0, 2.0) is None
+    assert learner.check_auto_apply_limits(20.0, 6.25, float("nan")) is not None
 
 
 def test_cooling_retains_existing_cooldown():
@@ -755,3 +729,16 @@ def test_heating_does_not_reuse_pre_adjustment_cycles():
         learner.add_cycle_metrics(CycleMetrics(overshoot=0.0, disturbances=["window_open"]))
     assert learner.calculate_pid_adjustment(100.0, 10.0, 2.0, check_auto_apply=True) is None
     assert learner._last_skip_reason == "insufficient_usable_data"
+
+
+@pytest.mark.parametrize("rise, overshoot, result", [(28, .1, "success"), (45, .1, "rollback"), (None, None, "rollback")])
+def test_gain_trial_uses_measured_recovery(rise, overshoot, result):
+    learner = AdaptiveLearner(heating_type="radiator")
+    before = CycleMetrics(
+        overshoot=.1, undershoot=.1, settling_time=10, rise_time=30, starting_delta=2.6, mode="heating"
+    )
+    learner.start_validation_mode(.1, baseline_cycles=[before] * 5, mode="heating")
+    cycle = CycleMetrics(
+        overshoot=overshoot, undershoot=.1, settling_time=10, rise_time=rise, starting_delta=2.6, mode="heating"
+    )
+    assert [learner.add_validation_cycle(cycle) for _ in range(5)] == [None] * 4 + [result]

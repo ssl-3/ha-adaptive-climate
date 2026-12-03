@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from ..adaptive.auto_apply import get_auto_apply_thresholds
 from ..adaptive.learning_coordinator import cycle_failures
 from ..const import (
-    MAX_UNDERSHOOT_KI_MULTIPLIER,
+    PID_LIMITS,
     VALIDATION_CYCLE_COUNT,
     get_convergence_thresholds,
 )
@@ -70,7 +70,6 @@ def build_learning_profile(
             profile[key] = round(value, 1 if key.startswith("settling_time") else 2)
 
     if recent:
-        # Recovery is judged at today's confidence, so an old cycle can read differently from how it was counted
         confidence = learner.get_convergence_confidence()
         failures = [cycle_failures(learner, c, confidence) for c in recent]
         profile["recent"] = "".join("p" if failed else "g" for failed in failures)
@@ -81,8 +80,6 @@ def build_learning_profile(
         if below is not None:
             profile["below"] = below
 
-    if learner.undershoot_detector.cumulative_ki_multiplier >= MAX_UNDERSHOOT_KI_MULTIPLIER:
-        profile["ki_boost_capped"] = True
     return profile
 
 
@@ -170,6 +167,8 @@ def build_learning_diagnosis(thermostat: AdaptiveThermostat, learner: AdaptiveLe
 
 def _diagnosis(thermostat: AdaptiveThermostat, learner: AdaptiveLearner) -> dict[str, Any]:
     diagnosis: dict[str, Any] = {"gains": _gains(thermostat._kp, thermostat._ki, thermostat._kd)}
+    if thermostat._ki >= PID_LIMITS["ki_max"]:
+        diagnosis["ki_boost_capped"] = True
     if thermostat._hvac_mode != get_hvac_cool_mode():
         diagnosis["tune"] = tune_state(thermostat, learner)
     physics = calculate_physics_gains(thermostat)

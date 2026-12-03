@@ -499,6 +499,7 @@ class TestHeaterControllerPWMThreshold:
         # time_changed was 10 minutes ago (600s), so time_off has definitely passed
         time_changed = time_module.monotonic() - 600
 
+        heater_controller._duty_accumulator_seconds = 145.0
         # Apply 60% output
         # With pwm=600, this gives time_on = 360s >= min_on=300s
         await heater_controller.async_set_control_value(
@@ -909,7 +910,7 @@ class TestHeaterControllerEventEmission:
             set_last_heat_cycle_time=set_last_heat_cycle_time,
             time_changed=time_changed,
             set_time_changed=set_time_changed,
-            force_on=False,
+            force_on=True,
             force_off=False,
             set_force_on=set_force_on,
             set_force_off=set_force_off,
@@ -932,7 +933,7 @@ class TestHeaterControllerEventEmission:
             time_changed=time_changed,
             set_time_changed=set_time_changed,
             force_on=False,
-            force_off=False,
+            force_off=True,
             set_force_on=set_force_on,
             set_force_off=set_force_off,
         )
@@ -1144,6 +1145,8 @@ class TestDutyAccumulation:
         assert controller._duty_accumulator_seconds == 0.0
 
         # Set last calc time to 60 seconds ago to simulate elapsed time
+        controller._pwm_controller.observe_actuator(MockHVACMode.HEAT, False)
+        controller._pwm_controller._requested_duty = .10
         controller._last_accumulator_calc_time = time.monotonic() - 60
 
         # Call with 10% output - should accumulate 60s * 0.1 = 6s
@@ -1165,7 +1168,7 @@ class TestDutyAccumulation:
         assert 5.9 < controller._duty_accumulator_seconds < 6.1
 
     @pytest.mark.asyncio
-    async def test_accumulator_capped_at_max(self, heater_controller):
+    async def test_undelivered_time_is_not_discarded_at_the_former_credit_cap(self, heater_controller):
         """Test accumulator never exceeds _max_accumulator (2 * min_on_cycle).
 
         max_accumulator = 2 * 300 = 600s
@@ -1192,6 +1195,8 @@ class TestDutyAccumulation:
         controller._duty_accumulator_seconds = 200.0
         # Set last calc time to 2000s ago - with 40% duty = 800s would be added
         # But max is 600, so should cap
+        controller._pwm_controller.observe_actuator(MockHVACMode.HEAT, False)
+        controller._pwm_controller._requested_duty = .40
         controller._last_accumulator_calc_time = time.monotonic() - 2000
 
         # Call with 40% output - would add 2000 * 0.4 = 800s
@@ -1210,11 +1215,10 @@ class TestDutyAccumulation:
             set_force_off=set_force_off,
         )
 
-        # Should be capped at max_accumulator (600s)
-        assert controller._duty_accumulator_seconds == 600.0
+        assert controller._duty_accumulator_seconds == pytest.approx(1000.0, abs=.1)
 
     @pytest.mark.asyncio
-    async def test_normal_duty_resets_accumulator(self, heater_controller):
+    async def test_normal_duty_preserves_accumulator(self, heater_controller):
         """Test output >= threshold resets accumulator to 0.
 
         50% output: time_on = 600 * 50 / 100 = 300s (= threshold)
@@ -1253,10 +1257,10 @@ class TestDutyAccumulation:
         )
 
         # Accumulator should be reset
-        assert controller._duty_accumulator_seconds == 0.0
+        assert controller._duty_accumulator_seconds == pytest.approx(150.0, abs=.01)
 
     @pytest.mark.asyncio
-    async def test_zero_output_resets_accumulator(self, heater_controller):
+    async def test_zero_output_preserves_accumulator(self, heater_controller):
         """Test control_output=0 resets accumulator."""
         import time
 
@@ -1290,7 +1294,7 @@ class TestDutyAccumulation:
         )
 
         # Accumulator should be reset
-        assert controller._duty_accumulator_seconds == 0.0
+        assert controller._duty_accumulator_seconds == pytest.approx(200.0, abs=.01)
 
 
 class TestCompressorMinCycleProtection:
@@ -2014,10 +2018,8 @@ class TestDutyAccumulatorPulse:
             set_force_off=set_force_off,
         )
 
-        # Verify turn_on was called (device state should be updated)
-        # Since we can't check async_call directly, verify accumulator was reduced
-        # Accumulator should be reduced by min_open_time (300 - 300 = 0)
-        assert controller._duty_accumulator_seconds == 0.0
+        assert controller._duty_accumulator_seconds == pytest.approx(300.0, abs=.01)
+        set_time_changed.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_accumulator_pulse_sets_has_demand(self, heater_controller):
@@ -2044,7 +2046,7 @@ class TestDutyAccumulatorPulse:
         controller._has_demand = False
 
         # Call with 10% output - should fire pulse
-        await controller.async_pwm_switch(
+        await controller.async_set_control_value(
             control_output=10.0,
             hvac_mode=MockHVACMode.HEAT,
             get_cycle_start_time=get_cycle_start_time,
@@ -2123,7 +2125,9 @@ class TestDutyAccumulatorPulse:
         set_force_off = MagicMock()
 
         # Set accumulator below threshold
-        controller._duty_accumulator_seconds = 200.0
+        controller._duty_accumulator_seconds = 20.0
+        controller._pwm_controller.observe_actuator(MockHVACMode.HEAT, False)
+        controller._pwm_controller._requested_duty = .10
         # Set last calc time to 60s ago
         controller._last_accumulator_calc_time = time.monotonic() - 60
 
@@ -2144,7 +2148,9 @@ class TestDutyAccumulatorPulse:
 
         # Accumulator should have increased by ~6s (60s * 10% duty)
         # 200 + 6 = 206 < 300 threshold, so heater stays off
-        assert 205.9 < controller._duty_accumulator_seconds < 206.1
+        assert 25.9 < controller._duty_accumulator_seconds < 26.1
+
+        set_time_changed.assert_not_called()
 
 
 class TestValveActuationTimeDelays:
@@ -3197,11 +3203,11 @@ class TestPWMTransitionBookkeeping:
 
         controller._async_send_and_verify.assert_not_awaited()
         set_time_changed.assert_not_called()
-        assert controller._duty_accumulator_seconds == credit
+        assert controller._duty_accumulator_seconds == pytest.approx(credit, abs=.01)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("output,active,credit", [
-        (60.0, False, 0.0),
+        (60.0, False, 145.0),
         (60.0, True, 0.0),
         (100.0, False, 0.0),
         (0.0, True, 0.0),
@@ -3238,4 +3244,4 @@ class TestPWMTransitionBookkeeping:
 
         controller._async_send_and_verify.assert_awaited_once()
         set_time_changed.assert_called_once_with(last_transition)
-        assert controller._duty_accumulator_seconds == 0.0
+        assert controller._duty_accumulator_seconds == pytest.approx(credit, abs=.01)

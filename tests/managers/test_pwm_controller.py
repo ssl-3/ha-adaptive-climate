@@ -360,7 +360,7 @@ class TestPWMControllerEarlyValveClose:
         # Verify close command was sent
         heater_controller.async_turn_off.assert_called_once()
 
-    async def test_early_valve_close_still_heating_before_offset(self, mock_thermostat):
+    async def test_hydronic_pwm_holds_open_while_heat_is_owed(self, mock_thermostat):
         """Before close command offset, heater remains on."""
         import time
         from homeassistant.components.climate import HVACMode
@@ -395,6 +395,7 @@ class TestPWMControllerEarlyValveClose:
         control_output = 50.0
         time_changed = time.monotonic()
 
+        controller._duty_accumulator_seconds = 10
         await controller.async_pwm_switch(
             control_output=control_output,
             hvac_mode=HVACMode.HEAT,
@@ -411,5 +412,5 @@ class TestPWMControllerEarlyValveClose:
         )
 
         # Verify heater stayed on (turn_on called, not turn_off)
-        heater_controller.async_turn_on.assert_called_once()
+        heater_controller.async_turn_on.assert_not_called()
         heater_controller.async_turn_off.assert_not_called()

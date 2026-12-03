@@ -156,16 +156,14 @@ class HeaterController:
             bookkeeper=self._bookkeeper,
         )
 
-        # Heat pipeline for committed heat tracking.
-        # Created for all PWM systems — transport_delay starts at 0 and is updated
-        # dynamically via set_transport_delay() when the coordinator learns the manifold delay.
+        # Only valve/manifold systems have in-flight water heat.
         self._heat_pipeline: HeatPipeline | None = (
             HeatPipeline(
                 transport_delay=0.0,
                 valve_time=valve_actuation_time,
                 tau=HeatPipeline.tau_for_heating_type(heating_type),
             )
-            if pwm
+            if pwm and (valve_actuation_time > 0 or heating_type == "floor_hydronic")
             else None
         )
 
@@ -405,6 +403,13 @@ class HeaterController:
         self._transport_delay = delay_seconds
         if self._pwm_controller:
             self._pwm_controller.set_transport_delay(delay_seconds)
+        if self._heat_pipeline is None and delay_seconds > 0 and self._pwm_controller is not None:
+            self._heat_pipeline = HeatPipeline(
+                transport_delay=delay_seconds,
+                valve_time=self._valve_actuation_time,
+                tau=HeatPipeline.tau_for_heating_type(self._heating_type),
+            )
+            self._pwm_controller.set_heat_pipeline(self._heat_pipeline)
         if self._heat_pipeline is not None:
             self._heat_pipeline.transport_delay = delay_seconds
 
@@ -429,6 +434,9 @@ class HeaterController:
         entities = self.get_entities(hvac_mode)
 
         if self._pwm:
+            # The auxiliary demand switch is not the relay that meters heat.
+            actuators = self._cooler_entity_id if hvac_mode == HVACMode.COOL else self._heater_entity_id
+            entities = actuators or entities
             expected = STATE_ON
             if self._heater_polarity_invert:
                 expected = STATE_OFF
@@ -522,6 +530,7 @@ class HeaterController:
         """Return True only when an OFF command passes cycle protection and is sent."""
         if force:
             self._timers.cancel_all()
+            self.reset_duty_accumulator()
 
         entities = self.get_entities(hvac_mode)
         thermostat_entity_id = self._thermostat.entity_id
@@ -672,9 +681,6 @@ class HeaterController:
         entities = self.get_entities(hvac_mode)
         thermostat_entity_id = self._thermostat.entity_id
 
-        # Cache is_active() result to avoid redundant HA state queries
-        device_is_active = self.is_active(hvac_mode)
-
         # Track demand state for cycle tracking
         old_has_demand = self._bookkeeper.has_demand
         new_has_demand = abs(control_output) > 0
@@ -704,49 +710,25 @@ class HeaterController:
                 self._timers.cancel_low_output()
 
         if self._pwm:
-            if abs(control_output) == self._difference:
-                if not device_is_active:
-                    _LOGGER.info(
-                        "%s: Output is %s. Request turning ON %s",
-                        thermostat_entity_id,
-                        self._difference,
-                        ", ".join(entities),
-                    )
-                transitioned = await self.async_turn_on(
-                    hvac_mode=hvac_mode,
-                    get_cycle_start_time=get_cycle_start_time,
-                    set_is_heating=set_is_heating,
-                    set_last_heat_cycle_time=set_last_heat_cycle_time,
-                )
-                if transitioned:
-                    set_time_changed(get_cycle_start_time())
-            elif abs(control_output) > 0:
-                await self.async_pwm_switch(
-                    control_output=control_output,
-                    hvac_mode=hvac_mode,
-                    get_cycle_start_time=get_cycle_start_time,
-                    set_is_heating=set_is_heating,
-                    set_last_heat_cycle_time=set_last_heat_cycle_time,
-                    time_changed=time_changed,
-                    set_time_changed=set_time_changed,
-                    force_on=force_on,
-                    force_off=force_off,
-                    set_force_on=set_force_on,
-                    set_force_off=set_force_off,
-                )
-            else:
-                if device_is_active:
-                    _LOGGER.info("%s: Output is 0. Request turning OFF %s", thermostat_entity_id, ", ".join(entities))
-                transitioned = await self.async_turn_off(
-                    hvac_mode=hvac_mode,
-                    get_cycle_start_time=get_cycle_start_time,
-                    set_is_heating=set_is_heating,
-                    set_last_heat_cycle_time=set_last_heat_cycle_time,
-                )
-                if transitioned:
-                    set_time_changed(get_cycle_start_time())
+            await self.async_pwm_switch(
+                control_output=control_output,
+                hvac_mode=hvac_mode,
+                get_cycle_start_time=get_cycle_start_time,
+                set_is_heating=set_is_heating,
+                set_last_heat_cycle_time=set_last_heat_cycle_time,
+                time_changed=time_changed,
+                set_time_changed=set_time_changed,
+                force_on=force_on,
+                force_off=force_off,
+                set_force_on=set_force_on,
+                set_force_off=set_force_off,
+            )
         else:
             await self.async_set_valve_value(abs(control_output), hvac_mode)
+
+    def observe_pwm_actuator(self, hvac_mode: HVACMode) -> None:
+        if self._pwm_controller is not None and hvac_mode in (HVACMode.HEAT, HVACMode.COOL):
+            self._pwm_controller.observe_actuator(hvac_mode, self.is_active(hvac_mode))
 
     def _near_target(self) -> bool:
         """Room within the learner's acceptable deviation: PWM pulses here are maintenance, not new demand."""

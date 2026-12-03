@@ -139,7 +139,7 @@ class AdaptiveLearner:
         self._confidence = ConfidenceTracker(self._convergence_thresholds)
 
         # Validation manager for safety checks and validation mode
-        self._validation = ValidationManager(self._convergence_thresholds["overshoot_max"])
+        self._validation = ValidationManager(self._convergence_thresholds["overshoot_max"], heating_type)
 
         # Auto-apply manager for safety gates and threshold-based decisions
         self._auto_apply = AutoApplyManager(heating_type)
@@ -511,9 +511,15 @@ class AdaptiveLearner:
         """Get learned heating rate for given conditions."""
         return self._heating_rate_learner.get_heating_rate(delta, outdoor_temp)
 
-    def start_validation_mode(self, baseline_overshoot: float) -> None:
-        """Start validation mode after auto-applying PID changes."""
-        self._validation.start_validation_mode(baseline_overshoot)
+    def start_validation_mode(
+        self,
+        baseline_overshoot: float | None,
+        *,
+        baseline_cycles: list[CycleMetrics] | None = None,
+        mode: str | None = None,
+    ) -> None:
+        """Start measuring the effect of the changed gains."""
+        self._validation.start_validation_mode(baseline_overshoot, baseline_cycles=baseline_cycles, mode=mode)
 
     def add_validation_cycle(self, metrics: CycleMetrics) -> str | None:
         """Add a cycle to validation tracking; returns None, 'success', or 'rollback'."""

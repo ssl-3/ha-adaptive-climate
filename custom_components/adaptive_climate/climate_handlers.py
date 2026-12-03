@@ -7,6 +7,7 @@ contact sensors, humidity detection, and thermal group leader tracking.
 from __future__ import annotations
 
 import logging
+import math
 import time
 
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -32,9 +33,11 @@ class ClimateHandlersMixin:
         if new_state is None:
             return
 
+        if not self._async_update_temp(new_state):
+            return
+
         self._previous_temp_time = self._cur_temp_time
         self._cur_temp_time = time.monotonic()
-        self._async_update_temp(new_state)
         self._trigger_source = "sensor"
         _LOGGER.debug("%s: Received new temperature: %s", self.entity_id, self._current_temp)
         await self._async_control_heating(calc_pid=True, is_temp_sensor_update=True)
@@ -88,6 +91,9 @@ class ClimateHandlersMixin:
         new_state = event.data["new_state"]
         if new_state is None:
             return
+
+        if self._heater_controller is not None:
+            self._heater_controller.observe_pwm_actuator(self._hvac_mode)
 
         # Update zone demand for CentralController when valve state changes
         if self._zone_id:
@@ -228,18 +234,30 @@ class ClimateHandlersMixin:
         # Update target temperature
         await self._temperature_manager.async_set_temperature(leader_temp)
 
-    @callback
-    def _async_update_temp(self, state):
-        """Update thermostat with latest state from sensor."""
-        if state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE, None):
-            _LOGGER.debug("%s: Sensor %s is %s, skipping update", self.entity_id, self._sensor_entity_id, state.state)
-            return
+    @staticmethod
+    def _finite_sensor_temperature(state) -> float | None:
+        if state is None:
+            return None
         try:
-            self._previous_temp = self._current_temp
-            self._current_temp = float(state.state)
-            self._last_sensor_update = time.monotonic()
-        except ValueError as ex:
-            _LOGGER.debug("%s: Unable to update from sensor %s: %s", self.entity_id, self._sensor_entity_id, ex)
+            temperature = float(state.state)
+        except (TypeError, ValueError):
+            return None
+        return temperature if math.isfinite(temperature) else None
+
+    def _remember_sensor_report(self, state) -> None:
+        # last_reported advances when HA receives the same value and attributes.
+        elapsed = max(0.0, (dt_util.utcnow() - state.last_reported).total_seconds())
+        self._last_sensor_update = max(self._last_sensor_update, time.monotonic() - elapsed)
+
+    @callback
+    def _async_update_temp(self, state) -> bool:
+        temperature = self._finite_sensor_temperature(state)
+        if temperature is None:
+            return False
+        self._previous_temp = self._current_temp
+        self._current_temp = temperature
+        self._remember_sensor_report(state)
+        return True
 
     @callback
     def _async_update_ext_temp(self, state):
