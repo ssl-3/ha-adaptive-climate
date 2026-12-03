@@ -139,7 +139,7 @@ class TestUndershootDetectionIntegration:
 
         gains_manager = PIDGainsManager(
             pid_controller=pid_controller,
-            initial_heating_gains=PIDGains(kp=pid_controller.kp, ki=old_ki, kd=pid_controller.kd),
+            initial_heating_gains=PIDGains(kp=100.0, ki=old_ki, kd=5.0),
         )
         gains_manager.set_gains(PIDChangeReason.UNDERSHOOT_BOOST, ki=new_ki)
         assert pid_controller.integral == pytest.approx(old_integral)
