@@ -551,8 +551,8 @@ class PIDStateManager:
         """Scale integral by a positive factor, then clamp.
 
         Unlike decay_integral, factor must be > 0 and is not clamped to 1,
-        so it can amplify the integral.  Used when adjusting Ki to prevent
-        output spikes: pass ``old_ki / new_ki``.
+        so it can amplify the integral. Do not use this for Ki changes:
+        the integral is already stored in output units.
 
         Args:
             factor: Scale factor, must be > 0 and finite.

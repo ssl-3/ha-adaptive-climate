@@ -17,6 +17,7 @@ from ..const import (
     MAX_AUTO_APPLIES_PER_SEASON,
     MAX_AUTO_APPLIES_LIFETIME,
     MAX_CUMULATIVE_DRIFT_PCT,
+    MAX_UNDERSHOOT_KI_MULTIPLIER,
     SEASONAL_SHIFT_BLOCK_DAYS,
 )
 
@@ -234,14 +235,20 @@ class ValidationManager:
             )
 
         # Check 3: Drift limit (cumulative drift from physics baseline)
-        drift_pct = self.calculate_drift_from_baseline(current_kp, current_ki, current_kd)
-        max_drift = MAX_CUMULATIVE_DRIFT_PCT / 100.0
-        if drift_pct > max_drift:
-            return (
-                "drift_limit",
-                f"Cumulative drift limit exceeded: {drift_pct * 100:.1f}% drift from physics baseline "
-                f"(max {MAX_CUMULATIVE_DRIFT_PCT}%). Consider reset_pid_to_physics service.",
-            )
+        # Use the same asymmetric envelope for gating and clipping. The
+        # undershoot path already permits Ki up to MAX_UNDERSHOOT_KI_MULTIPLIER
+        # times baseline; a valid undershoot adjustment must not lock out tuning.
+        for name, value, base, lower, upper in self._gain_envelopes(current_kp, current_ki, current_kd):
+            if base is None or base <= 0:
+                continue
+            ratio = round(value / base, 6)
+            if ratio < lower or ratio > upper:
+                drift_pct = abs(ratio - 1.0) * 100
+                return (
+                    "drift_limit",
+                    f"Cumulative drift limit exceeded: {drift_pct:.1f}% drift from physics baseline "
+                    f"for {name} (allowed {lower:.2f}–{upper:.2f}x). Consider reset_pid_to_physics service.",
+                )
 
         # Check 4: Seasonal shift block (cooldown after weather regime change)
         if self._last_seasonal_shift is not None:
@@ -384,20 +391,24 @@ class ValidationManager:
             kd,
         )
 
-    def clip_to_drift_limit(self, kp: float, ki: float, kd: float) -> tuple[float, float, float]:
-        """Clip each gain to within MAX_CUMULATIVE_DRIFT_PCT of its physics baseline (unchanged without one)."""
+    def _gain_envelopes(self, kp: float, ki: float, kd: float):
+        """Single source of truth for the drift gate and proposed gain clipping."""
         limit = MAX_CUMULATIVE_DRIFT_PCT / 100.0
+        return (
+            ("Kp", kp, self._physics_baseline_kp, 1 - limit, 1 + limit),
+            ("Ki", ki, self._physics_baseline_ki, 1 - limit, MAX_UNDERSHOOT_KI_MULTIPLIER),
+            ("Kd", kd, self._physics_baseline_kd, 1 - limit, 1 + limit),
+        )
 
-        def clip(value: float, base: float | None) -> float:
+    def clip_to_drift_limit(self, kp: float, ki: float, kd: float) -> tuple[float, float, float]:
+        """Clip proposed gains to the same per-gain envelope used by the gate."""
+        def clip(value: float, base: float | None, lower: float, upper: float) -> float:
             if base is None or base <= 0:
                 return value
-            return min(max(value, base * (1 - limit)), base * (1 + limit))
+            return min(max(value, base * lower), base * upper)
 
-        return (
-            clip(kp, self._physics_baseline_kp),
-            clip(ki, self._physics_baseline_ki),
-            clip(kd, self._physics_baseline_kd),
-        )
+        p, i, d = (clip(value, base, lower, upper) for _, value, base, lower, upper in self._gain_envelopes(kp, ki, kd))
+        return p, i, d
 
     def calculate_drift_from_baseline(
         self,

@@ -20,7 +20,6 @@ from ..const import (
     MIN_ADJUSTMENT_INTERVAL,
     MIN_ADJUSTMENT_CYCLES,
     MAX_UNDERSHOOT_KI_MULTIPLIER,
-    MAX_CUMULATIVE_DRIFT_PCT,
     CONFIDENCE_INCREASE_PER_GOOD_CYCLE,
     CONVERGENCE_CONFIDENCE_HIGH,
     PIDChangeReason,
@@ -215,9 +214,8 @@ def calculate_pid_adjustment(
         clipped = learner._validation.clip_to_drift_limit(new_kp, new_ki, new_kd)
         if clipped != (new_kp, new_ki, new_kd):
             _LOGGER.info(
-                "Auto-apply (%s mode): gains clipped to %d%% drift from physics baseline",
+                "Auto-apply (%s mode): gains clipped to per-gain drift bounds",
                 mode_to_str(mode),
-                MAX_CUMULATIVE_DRIFT_PCT,
             )
         new_kp, new_ki, new_kd = clipped
         # Absolute P gain bounds take precedence over a stale drift envelope.
