@@ -24,7 +24,7 @@ except (ImportError, ValueError):
         "forced_air": {"decay_exponent": 0.5},
     }
 
-# Minimum time delta (seconds) required for integral/derivative updates
+# Minimum accumulated time delta (seconds) required for derivative updates
 # Rationale: 5s allows 5s sensor intervals, provides 5:1 SNR for 0.1°C noise, 102x safety margin vs 0.049s spike
 # Balances responsiveness with noise rejection for fast sensor update rates
 MIN_DT_FOR_DERIVATIVE = 5.0
@@ -191,6 +191,8 @@ class PID:
         self._integral = 0.0
         self._derivative = 0.0
         self._derivative_filtered = 0.0  # EMA-filtered derivative value
+        self._derivative_elapsed = 0.0
+        self._derivative_delta = 0.0
         self._derivative_filter_alpha = derivative_filter_alpha
         self._last_set_point = 0
         self._set_point = 0
@@ -550,6 +552,8 @@ class PID:
         self._last_input = None
         self._last_input_time = None
         self._derivative_filtered = 0.0
+        self._derivative_elapsed = 0.0
+        self._derivative_delta = 0.0
         if self._thermal_recovery is not None:
             self._thermal_recovery.reset()
 
@@ -766,9 +770,9 @@ class PID:
         if self.has_transfer_state:
             self.prepare_bumpless_transfer()
 
-        # Apply timing threshold to prevent derivative spikes from rapid non-sensor calls
-        # Only update integral and derivative if dt >= MIN_DT_FOR_DERIVATIVE
-        if self._dt >= MIN_DT_FOR_DERIVATIVE:
+        # Integrate every positive elapsed interval. The derivative noise gate
+        # must not discard elapsed time from the integral.
+        if self._dt > 0:
             # Back-calculation anti-windup: prevent windup when saturated AND error drives further saturation
             # Allow wind-down when error opposes saturation (e.g., saturated high but error negative)
             # Integrate continuously; do not reset on setpoint change
@@ -840,11 +844,15 @@ class PID:
                 self._out_min - self._external - self._feedforward,
             )
 
-            # Calculate derivative
-            # Convert dt to hours for dimensional correctness
-            # Kd has units of %/(°C/hour), so dt must be in hours
-            dt_hours = self._dt / 3600.0
-            raw_derivative = -(self._Kd * self._input_diff) / dt_hours
+        # Accumulate displacement and elapsed time across short samples.
+        if self._dt > 0:
+            self._derivative_elapsed += self._dt
+            self._derivative_delta += self._input_diff
+        if self._dt > 0 and self._derivative_elapsed >= MIN_DT_FOR_DERIVATIVE:
+            dt_hours = self._derivative_elapsed / 3600.0
+            raw_derivative = -(self._Kd * self._derivative_delta) / dt_hours
+            self._derivative_elapsed = 0.0
+            self._derivative_delta = 0.0
 
             # Apply EMA filter to reduce sensor noise amplification
             # Formula: filtered = alpha * raw + (1 - alpha) * prev_filtered
@@ -856,22 +864,12 @@ class PID:
             )
             self._derivative = self._derivative_filtered
 
-        elif self._dt > 0:
-            # dt is positive but below threshold - freeze I and D at last values
-            # Prevents derivative spikes from rapid non-sensor calls (external, contact, periodic loop)
-            # Integral and derivative remain unchanged from previous calculation
-            _LOGGER.debug(
-                "PID: dt=%.3fs < %.1fs threshold, freeze I=%.2f D=%.2f (rapid non-sensor call)",
-                self._dt,
-                MIN_DT_FOR_DERIVATIVE,
-                self._integral,
-                self._derivative_filtered,
-            )
-        else:
-            # First call (dt=0) - initialize D to zero, preserve restored I
-            # Note: Don't reset integral - it may have been restored from previous session
+        elif self._dt <= 0:
+            # Restart/invalid timing: discard derivative sample, preserve integral.
             self._derivative = 0.0
             self._derivative_filtered = 0.0
+            self._derivative_elapsed = 0.0
+            self._derivative_delta = 0.0
 
         # Compute PID Output
         # Formula: output = P + I + D + E - F
