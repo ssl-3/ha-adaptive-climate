@@ -2,7 +2,6 @@
 const TAG = 'adaptive-climate-learning-card';
 const DASH = '–';
 const WIDE_FROM = 520;
-const RATE_FLOOR = 0.75;
 const SCALE = { rate: 2, overshoot: 0.5, settling: 120 };
 const RATE_HEADROOM = 1.25;
 const PHYSICS_FLAG = 1.5;
@@ -81,9 +80,8 @@ function measures(a, rate = SCALE.rate) {
   const rows = [
     bar('undershoot', 'undershoot', a.undershoot, a.undershoot_limit, SCALE.overshoot, '°', 2, (v, r) => v > r,
       (v, r) => v / r, (v) => `Ends ${trim(v, 1)}° below target`),
-    bar('rate', 'heats at', a.heating_rate, a.heating_rate_expected, rate, '°/h', 1,
-      (v, r) => Math.round((v / r) * 100) < RATE_FLOOR * 100, (v, r) => (RATE_FLOOR * r) / v,
-      (v, r) => `Heats at ${Math.round((v / r) * 100)}% of the expected rate`),
+    bar('rate', 'heats at', a.heating_rate, null, rate, '°/h', 1,
+      () => false, () => 0, () => ''),
     bar('overshoot', 'overshoot', a.overshoot, a.overshoot_limit, SCALE.overshoot, '°', 2, (v, r) => v > r,
       (v, r) => v / r, (v) => `Overshoots by ${trim(v, 2)}°`),
     bar('settling', 'settles in', a.settling_time, a.settling_time_limit, SCALE.settling, ' min', 0, (v, r) => v > r,
@@ -194,8 +192,8 @@ function gains(a) {
 }
 
 function rateScale(objs) {
-  const expected = objs.map((o) => num(o && o.attributes && o.attributes.learning && o.attributes.learning.heating_rate_expected) || 0);
-  return Math.max(SCALE.rate, RATE_HEADROOM * Math.max(0, ...expected));
+  const observed = objs.map((o) => num(o && o.attributes && o.attributes.learning && o.attributes.learning.heating_rate) || 0);
+  return Math.max(SCALE.rate, RATE_HEADROOM * Math.max(0, ...observed));
 }
 
 function zoneProfile(id, stateObj, rate = SCALE.rate) {

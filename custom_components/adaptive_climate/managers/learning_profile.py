@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 import logging
-import math
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.util import dt as dt_util
-
 from ..adaptive.auto_apply import get_auto_apply_thresholds
 from ..adaptive.learning_coordinator import cycle_failures
-from ..adaptive.physics import calculate_expected_heating_rate
 from ..const import (
     MAX_UNDERSHOOT_KI_MULTIPLIER,
-    SUBSEQUENT_LEARNING_CYCLE_MULTIPLIER,
     VALIDATION_CYCLE_COUNT,
     get_convergence_thresholds,
 )
@@ -62,10 +57,10 @@ def build_learning_profile(
         "undershoot": _mean([c.undershoot for c in recent if c.undershoot is not None]),
         "settling_time": _mean([c.settling_time for c in history if c.settling_time is not None]),
     }
-    expected = calculate_expected_heating_rate(heating_type, tau, area_m2, max_power_w, supply_temperature)["baseline"]
+    # The observed session rate is descriptive, not a score against a
+    # nominal floor-area/power-density model.
     values: dict[str, float | None] = {
         **measured,
-        "heating_rate_expected": expected if expected > 0 else None,
         "overshoot_limit": thresholds["overshoot_max"],
         "undershoot_limit": thresholds["undershoot_max"],
         "settling_time_limit": thresholds["settling_time_max"],
@@ -131,15 +126,13 @@ def tune_state(thermostat: AdaptiveThermostat, learner: AdaptiveLearner) -> dict
 
     thresholds = get_auto_apply_thresholds(learner._heating_type)
     min_cycles = thresholds["min_cycles"]
-    if learner._heating_auto_apply_count > 0:
-        min_cycles = int(min_cycles * SUBSEQUENT_LEARNING_CYCLE_MULTIPLIER)
-    cycles_left = int(min_cycles) - len(learner.cycle_history)
-    hours_left = 0
-    last = learner.get_last_adjustment_time()
-    if last is not None:
-        cycles_left = max(cycles_left, int(thresholds["cooldown_cycles"]) - learner._cycles_since_last_adjustment)
-        hours_left = math.ceil(thresholds["cooldown_hours"] - (dt_util.utcnow() - last).total_seconds() / 3600)
-    left = {key: value for key, value in (("cycles_left", cycles_left), ("hours_left", hours_left)) if value > 0}
+    history = learner.cycle_history
+    if learner.get_last_adjustment_time() is not None:
+        count = min(len(history), learner._cycles_since_last_adjustment)
+        history = history[-count:] if count > 0 else []
+    recent = history[-(int(min_cycles) * 2):]
+    cycles_left = int(min_cycles) - sum(not c.is_disturbed for c in recent)
+    left = {"cycles_left": cycles_left} if cycles_left > 0 else {}
     tune: dict[str, Any] = {"state": "waiting", **left} if left else {"state": "ready"}
     if learner._last_skip_reason is not None:
         tune["last"] = learner._last_skip_reason

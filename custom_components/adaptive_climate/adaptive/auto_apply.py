@@ -25,7 +25,7 @@ from ..helpers.hvac_mode import mode_to_str
 _LOGGER = logging.getLogger(__name__)
 
 
-def get_auto_apply_thresholds(heating_type: str | None = None) -> dict[str, float]:
+def get_auto_apply_thresholds(heating_type: str | None = None, mode=None) -> dict[str, float]:
     """
     Get auto-apply thresholds for a specific heating type.
 
@@ -39,14 +39,22 @@ def get_auto_apply_thresholds(heating_type: str | None = None) -> dict[str, floa
         Dict with auto-apply threshold values (confidence_first, confidence_subsequent,
         min_cycles, cooldown_hours, cooldown_cycles)
     """
+    from ..helpers.hvac_mode import get_hvac_cool_mode
+
     if heating_type and heating_type in AUTO_APPLY_THRESHOLDS:
-        return AUTO_APPLY_THRESHOLDS[heating_type]
-    if heating_type:
-        _LOGGER.warning(
-            "Unknown heating_type %r; falling back to convector auto-apply thresholds",
-            heating_type,
-        )
-    return AUTO_APPLY_THRESHOLDS[HeatingType.CONVECTOR]
+        thresholds = AUTO_APPLY_THRESHOLDS[heating_type]
+    else:
+        if heating_type:
+            _LOGGER.warning(
+                "Unknown heating_type %r; falling back to convector auto-apply thresholds",
+                heating_type,
+            )
+        thresholds = AUTO_APPLY_THRESHOLDS[HeatingType.CONVECTOR]
+
+    if mode == get_hvac_cool_mode():
+        return thresholds
+    # Heating: fresh usable thermal cycles, not elapsed wall-clock time.
+    return {**thresholds, "cooldown_hours": 0, "cooldown_cycles": thresholds["min_cycles"]}
 
 
 class AutoApplyManager:
@@ -86,8 +94,8 @@ class AutoApplyManager:
 
         Learning status is not a gate: confidence only rises once the gains are
         good, so waiting for it would lock tuning out. The returned min_cycles
-        (doubled after the first apply), cooldown hours and cooldown cycles are
-        enforced by the caller.
+        and cooldown cycle requirements are enforced by the caller. Heating has
+        no additional wall-clock cooldown; cooling keeps its existing policy.
 
         Args:
             validation_manager: ValidationManager instance for safety checks
@@ -139,15 +147,15 @@ class AutoApplyManager:
             return False, None, None, None
 
         # Get heating-type-specific thresholds
-        thresholds = get_auto_apply_thresholds(self._heating_type)
+        thresholds = get_auto_apply_thresholds(self._heating_type, mode)
 
         # All gates passed - calculate adjusted parameters
         min_interval_hours = thresholds["cooldown_hours"]
         min_adjustment_cycles = thresholds["cooldown_cycles"]
         min_cycles = thresholds["min_cycles"]
 
-        # Subsequent learning requires more cycles for higher confidence
-        if auto_apply_count > 0:
+        # Keep the inherited cooling policy; heating uses fresh cycles instead.
+        if auto_apply_count > 0 and mode == get_hvac_cool_mode():
             min_cycles = int(min_cycles * SUBSEQUENT_LEARNING_CYCLE_MULTIPLIER)
 
         _LOGGER.debug(

@@ -621,6 +621,7 @@ class CycleMetricsRecorder:
         self._adaptive_learner.update_convergence_confidence(metrics, mode=hvac_mode)
 
         # Check if we're in validation mode and handle validation
+        validation_result = None
         if self._adaptive_learner.is_in_validation_mode():
             validation_result = self._adaptive_learner.add_validation_cycle(metrics)
 
@@ -653,7 +654,11 @@ class CycleMetricsRecorder:
         )
 
         # Trigger auto-apply check if callback configured (and not in validation mode)
-        if self._on_auto_apply_check is not None and not self._adaptive_learner.is_in_validation_mode():
+        if (
+            self._on_auto_apply_check is not None
+            and validation_result != "rollback"
+            and not self._adaptive_learner.is_in_validation_mode()
+        ):
             self._hass.async_create_background_task(self._on_auto_apply_check(), "adaptive_climate_auto_apply_check")
 
         # Emit CYCLE_ENDED event FIRST so handlers (e.g. heating-rate updaters) can
