@@ -33,7 +33,7 @@ const TUNE_BLOCKED = {
   no_baseline: 'no starting values yet',
 };
 const LAST_CHECK = {
-  converged: 'the room is already on target',
+  converged: 'recorded cycle averages passed tuning thresholds',
   no_rules_triggered: 'nothing to adjust',
   no_change: 'the gains would not change',
   insufficient_usable_data: 'too few usable cycles',
