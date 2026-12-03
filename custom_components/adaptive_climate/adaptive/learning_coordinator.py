@@ -125,6 +125,12 @@ def calculate_pid_adjustment(
         learner._last_skip_reason = "insufficient_data"
         return None
 
+    # Use only cycles recorded after the last gain adjustment for heating.
+    # Keep the complete persisted history for diagnostics and other learners.
+    if check_auto_apply and mode != get_hvac_cool_mode() and learner._last_adjustment_time is not None:
+        count = min(len(cycle_history), learner._cycles_since_last_adjustment)
+        cycle_history = cycle_history[-count:] if count > 0 else []
+
     # Compute averaged metrics (with outlier rejection and disturbed-cycle filtering)
     averages = compute_cycle_averages(cycle_history, min_cycles, learner._heating_type)
     if averages is None:

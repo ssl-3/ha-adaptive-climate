@@ -9,7 +9,6 @@ from homeassistant.util import dt as dt_util
 from custom_components.adaptive_climate.adaptive.cycle_analysis import CycleMetrics
 from custom_components.adaptive_climate.adaptive.learning import AdaptiveLearner
 from custom_components.adaptive_climate.adaptive.learning_coordinator import cycle_failures
-from custom_components.adaptive_climate.adaptive.physics import calculate_expected_heating_rate
 from custom_components.adaptive_climate.const import (
     MAX_AUTO_APPLIES_LIFETIME,
     MAX_AUTO_APPLIES_PER_SEASON,
@@ -51,7 +50,6 @@ def test_full_profile():
         "heating_type": "radiator",
         "area_m2": 18.0,
         "heating_rate": 0.91,
-        "heating_rate_expected": round(calculate_expected_heating_rate("radiator")["baseline"], 2),
         "overshoot": 0.2,
         "overshoot_limit": th["overshoot_max"],
         "undershoot_limit": th["undershoot_max"],
@@ -66,7 +64,8 @@ def test_no_cycles_omits_measured_keys():
     p = profile(make_learner())
     assert p["cycles"] == 0
     assert not {"heating_rate", "overshoot", "undershoot", "settling_time", "area_m2", "recent"} & p.keys()
-    assert {"heating_rate_expected", "overshoot_limit", "undershoot_limit", "settling_time_limit"} <= p.keys()
+    assert {"overshoot_limit", "undershoot_limit", "settling_time_limit"} <= p.keys()
+    assert "heating_rate_expected" not in p
 
 
 def test_none_metrics_are_skipped():
@@ -192,22 +191,19 @@ def test_tune_last_skip_reason_only_when_ready_or_waiting():
 
 
 def test_tune_waiting_for_cycles():
-    # Radiator needs 7 cycles, doubled after the first auto-apply
+    # Radiator needs 7 usable cycles, including after the first auto-apply
     assert tune(tuned_learner(cycles=2)) == {"state": "waiting", "cycles_left": 5}
     learner = tuned_learner(cycles=2)
     learner._heating_auto_apply_count = 1
-    assert tune(learner) == {"state": "waiting", "cycles_left": 12}
+    assert tune(learner) == {"state": "waiting", "cycles_left": 5}
 
 
 def test_tune_waiting_for_cooldown():
     learner = tuned_learner(cycles=20)
     learner.mark_adjustment_applied()
     learner._cycles_since_last_adjustment = 4
-    assert tune(learner) == {"state": "waiting", "cycles_left": 8, "hours_left": 72}
-    learner._cycles_since_last_adjustment = 12
-    learner._last_adjustment_time = dt_util.utcnow() - timedelta(hours=58.5)
-    assert tune(learner) == {"state": "waiting", "hours_left": 14}
-    learner._last_adjustment_time = dt_util.utcnow() - timedelta(hours=73)
+    assert tune(learner) == {"state": "waiting", "cycles_left": 3}
+    learner._cycles_since_last_adjustment = 7
     assert tune(learner) == {"state": "ready"}
 
 

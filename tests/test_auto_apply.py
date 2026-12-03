@@ -363,8 +363,8 @@ class TestHeatingTypeThresholds:
         assert "confidence_first" not in thresholds
         assert "confidence_subsequent" not in thresholds
         assert thresholds["min_cycles"] == 8
-        assert thresholds["cooldown_hours"] == 96
-        assert thresholds["cooldown_cycles"] == 15
+        assert thresholds["cooldown_hours"] == 0
+        assert thresholds["cooldown_cycles"] == 8
 
     def test_auto_apply_threshold_forced_air(self):
         """Test forced_air heating type has correct thresholds."""
@@ -372,9 +372,9 @@ class TestHeatingTypeThresholds:
 
         assert "confidence_first" not in thresholds
         assert "confidence_subsequent" not in thresholds
-        assert thresholds["cooldown_hours"] == 36
+        assert thresholds["cooldown_hours"] == 0
         assert thresholds["min_cycles"] == 6
-        assert thresholds["cooldown_cycles"] == 8
+        assert thresholds["cooldown_cycles"] == 6
 
     def test_auto_apply_threshold_radiator(self):
         """Test radiator heating type has correct thresholds."""
@@ -383,8 +383,8 @@ class TestHeatingTypeThresholds:
         assert "confidence_first" not in thresholds
         assert "confidence_subsequent" not in thresholds
         assert thresholds["min_cycles"] == 7
-        assert thresholds["cooldown_hours"] == 72
-        assert thresholds["cooldown_cycles"] == 12
+        assert thresholds["cooldown_hours"] == 0
+        assert thresholds["cooldown_cycles"] == 7
 
     def test_auto_apply_threshold_convector(self):
         """Test convector heating type (baseline) has correct thresholds."""
@@ -393,8 +393,8 @@ class TestHeatingTypeThresholds:
         assert "confidence_first" not in thresholds
         assert "confidence_subsequent" not in thresholds
         assert thresholds["min_cycles"] == 6
-        assert thresholds["cooldown_hours"] == 48
-        assert thresholds["cooldown_cycles"] == 10
+        assert thresholds["cooldown_hours"] == 0
+        assert thresholds["cooldown_cycles"] == 6
 
     def test_auto_apply_threshold_unknown_defaults_to_convector(self):
         """Test unknown heating type defaults to convector thresholds."""
@@ -460,7 +460,7 @@ class TestTierBasedAutoApplyGating:
 
     def test_first_auto_apply_allowed_while_collecting(self):
         """Zero confidence (status collecting) passes the gate with the floor thresholds."""
-        thresholds = AUTO_APPLY_THRESHOLDS[HEATING_TYPE_FLOOR_HYDRONIC]
+        thresholds = get_auto_apply_thresholds(HEATING_TYPE_FLOOR_HYDRONIC)
         assert self._gates() == (
             True,
             thresholds["cooldown_hours"],
@@ -468,13 +468,13 @@ class TestTierBasedAutoApplyGating:
             thresholds["min_cycles"],
         )
 
-    def test_subsequent_auto_apply_doubles_min_cycles(self):
-        """After the first apply the gate still passes below 'optimized' but asks for twice the cycles."""
+    def test_subsequent_heating_auto_apply_uses_same_fresh_cycle_requirement(self):
+        """Heating requires a fresh observation window, not ever-growing delays."""
         learner = AdaptiveLearner(heating_type=HEATING_TYPE_FLOOR_HYDRONIC)
         learner._heating_auto_apply_count = 1
         passed, _, _, min_cycles = self._gates(learner)
         assert passed is True
-        assert min_cycles == AUTO_APPLY_THRESHOLDS[HEATING_TYPE_FLOOR_HYDRONIC]["min_cycles"] * 2
+        assert min_cycles == AUTO_APPLY_THRESHOLDS[HEATING_TYPE_FLOOR_HYDRONIC]["min_cycles"]
 
     def test_validation_mode_blocks(self):
         learner = AdaptiveLearner(heating_type=HEATING_TYPE_FLOOR_HYDRONIC)
@@ -630,18 +630,13 @@ class TestAutoApplyCooldown:
     def _apply(self, learner):
         return learner.calculate_pid_adjustment(100.0, 10.0, 2.0, check_auto_apply=True)
 
-    def test_cooldown_hours_block_second_apply(self):
+    def test_heating_does_not_wait_after_fresh_cycles(self):
         learner = self._learner_after_first_apply()
-        thresholds = AUTO_APPLY_THRESHOLDS[HEATING_TYPE_FLOOR_HYDRONIC]
-        assert learner._cycles_since_last_adjustment >= thresholds["cooldown_cycles"]
-        learner._last_adjustment_time -= timedelta(hours=thresholds["cooldown_hours"] - 1)
-
-        assert self._apply(learner) is None
-        assert learner._last_skip_reason == "rate_limited"
+        assert self._apply(learner) is not None
 
     def test_cooldown_cycles_block_second_apply(self):
         learner = self._learner_after_first_apply()
-        thresholds = AUTO_APPLY_THRESHOLDS[HEATING_TYPE_FLOOR_HYDRONIC]
+        thresholds = get_auto_apply_thresholds(HEATING_TYPE_FLOOR_HYDRONIC)
         learner._last_adjustment_time -= timedelta(hours=thresholds["cooldown_hours"] + 1)
         learner._cycles_since_last_adjustment = thresholds["cooldown_cycles"] - 1
 
@@ -742,3 +737,21 @@ def test_gain_envelope_preserves_p_and_d_limits():
     assert learner.check_auto_apply_limits(31.0, 6.25, 1.0) is not None
     assert learner.check_auto_apply_limits(20.0, 6.25, 1.51) is not None
     assert learner.check_auto_apply_limits(20.0, 6.25, 1.0) is None
+
+
+def test_cooling_retains_existing_cooldown():
+    from homeassistant.components.climate import HVACMode
+
+    assert get_auto_apply_thresholds(HEATING_TYPE_RADIATOR, HVACMode.COOL)["cooldown_hours"] == 72
+
+
+def test_heating_does_not_reuse_pre_adjustment_cycles():
+    learner = AdaptiveLearner(heating_type=HEATING_TYPE_RADIATOR)
+    learner.set_physics_baseline(100.0, 10.0, 2.0)
+    for _ in range(20):
+        learner.add_cycle_metrics(_undershoot_cycle())
+    learner.mark_adjustment_applied()
+    for _ in range(7):
+        learner.add_cycle_metrics(CycleMetrics(overshoot=0.0, disturbances=["window_open"]))
+    assert learner.calculate_pid_adjustment(100.0, 10.0, 2.0, check_auto_apply=True) is None
+    assert learner._last_skip_reason == "insufficient_usable_data"
