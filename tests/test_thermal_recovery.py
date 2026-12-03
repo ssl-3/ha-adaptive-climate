@@ -17,7 +17,7 @@ def test_recovery_uses_full_output_without_waiting_for_integral():
 
 def test_recovery_tapers_and_does_not_force_heat_at_or_above_target():
     pid = PID(10, 0, 0, out_min=0, out_max=100, heater_thermal_time_constant=0)
-    for i, (temp, expected) in enumerate([(19, 100), (19.5, 50), (19.9, 10), (20, 0), (20.1, 0)]):
+    for i, (temp, expected) in enumerate([(19, 100), (19.5, 100), (19.9, 100), (19.95, 50), (20, 0), (20.1, 0), (19.95, 0.5)]):
         output, _ = pid.calc(temp, 20, i * 4, i * 4 - 4 if i else None)
         assert output == pytest.approx(expected)
 
@@ -49,3 +49,26 @@ def test_ordinary_pid_unchanged_without_equipment_parameter():
 def test_cooling_not_affected():
     pid = PID(10, 0, 0, out_min=-100, out_max=0, heater_thermal_time_constant=0)
     assert pid.calc(22, 20, 0, None)[0] == -20
+
+
+def test_recovery_does_not_throttle_a_stalled_room():
+    model = ThermalRecovery(300, "°F", tolerance_k=0.3 * 5 / 9, pwm_seconds=120)
+    assert model.demand(68.7, 2.6, 0, 100) == 100
+    assert model.demand(70.8, 0.5, 900, 100) == 100
+    for t in range(1020, 1860, 120):
+        assert model.demand(70.8, 0.5, t, 100) == 100
+
+
+def test_taper_uses_observed_rate_and_actuation_time():
+    model = ThermalRecovery(300, "°F", tolerance_k=0.3 * 5 / 9, pwm_seconds=120)
+    model.demand(70.0, 1.3, 0, 100)
+    assert model.demand(70.1, 1.2, 120, 100) == 100
+    assert 0 < model.demand(70.1, 0.25, 120, 100) < 100
+
+
+def test_maintenance_ripple_does_not_reengage_recovery():
+    model = ThermalRecovery(0, tolerance_k=0.3)
+    assert model.demand(18, 2, 0, 100) == 100
+    assert model.demand(20, 0, 60, 100) == 0
+    assert model.demand(19.9, 0.1, 64, 100) == 0
+    assert model.demand(19.6, 0.4, 68, 100) == 100

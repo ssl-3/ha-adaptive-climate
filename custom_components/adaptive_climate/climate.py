@@ -472,6 +472,7 @@ class AdaptiveThermostat(
             heating_type=self._heating_type,
             heater_thermal_time_constant=config.heater_thermal_time_constant,
             temperature_unit=self._unit,
+            recovery_pwm_seconds=self._pwm,
         )
         self._pid_controller.mode = "AUTO"
 

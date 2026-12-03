@@ -36,11 +36,9 @@ BUMPLESS_TRANSFER_THRESHOLD = 2.0
 DEAD_TIME_INTEGRAL_RATE = 0.25
 
 
-# Recovery policy in physical temperature-difference units, not native units.
-# A projected deficit of >=1 K warrants full allowed output. The demand
-# declines continuously to zero as the predicted deficit approaches zero.
-# These are commissioning policy choices, not estimates of any specific room.
-RECOVERY_FULL_DEFICIT_K = 1.0
+# Recovery taper is governed by observed warming over an actuation interval.
+# The minimum width is a provisional control-resolution floor, not a room model.
+RECOVERY_MIN_TAPER_K = 0.1
 RECOVERY_RATE_WINDOW_S = 120.0
 RECOVERY_RATE_FILTER_S = 120.0
 RECOVERY_MAX_GAP_S = 600.0
@@ -54,11 +52,20 @@ class ThermalRecovery:
     residual temperature rise. Background gains/losses are not identified.
     """
 
-    def __init__(self, heater_tau_s: float, temperature_unit: str = "°C"):
+    def __init__(
+        self, heater_tau_s: float, temperature_unit: str = "°C",
+        tolerance_k: float = 0.3, pwm_seconds: float = 0.0,
+    ):
         if not math.isfinite(heater_tau_s) or heater_tau_s < 0:
             raise ValueError("Heater thermal time constant must be finite and nonnegative")
+        if not math.isfinite(tolerance_k) or tolerance_k < 0:
+            raise ValueError("Recovery tolerance must be finite and nonnegative")
+        if not math.isfinite(pwm_seconds) or pwm_seconds < 0:
+            raise ValueError("PWM period must be finite and nonnegative")
         self._tau_s = heater_tau_s
         self._native_to_k = 5.0 / 9.0 if temperature_unit == "°F" else 1.0
+        self._entry_k = max(tolerance_k, RECOVERY_MIN_TAPER_K)
+        self._actuation_s = max(pwm_seconds, RECOVERY_RATE_WINDOW_S)
         self.reset()
 
     def reset(self):
@@ -66,6 +73,7 @@ class ThermalRecovery:
         self._anchor_time = None
         self._last_time = None
         self._rate_k_s = 0.0
+        self._recovering = False
 
     def demand(self, temperature, error, timestamp, maximum, transport_delay_s=0.0):
         """Return a demand floor in output units, limited to [0, maximum]."""
@@ -87,9 +95,21 @@ class ThermalRecovery:
             self._anchor_temp = temperature_k
             self._anchor_time = timestamp
 
-        coast_k = max(0.0, self._rate_k_s) * (self._tau_s + max(0.0, transport_delay_s))
-        projected_deficit_k = error * self._native_to_k - coast_k
-        fraction = min(1.0, max(0.0, projected_deficit_k / RECOVERY_FULL_DEFICIT_K))
+        error_k = error * self._native_to_k
+        # Hysteresis separates setback recovery from ordinary maintenance.
+        # Keep recovery active through the approach until the target is reached.
+        if error_k <= 1e-9:
+            self._recovering = False
+        elif error_k >= self._entry_k:
+            self._recovering = True
+        if not self._recovering:
+            return 0.0
+
+        rate = max(0.0, self._rate_k_s)
+        coast_k = rate * (self._tau_s + max(0.0, transport_delay_s))
+        taper_k = max(RECOVERY_MIN_TAPER_K, rate * self._actuation_s)
+        projected_deficit_k = error_k - coast_k
+        fraction = min(1.0, max(0.0, projected_deficit_k / taper_k))
         return maximum * fraction
 
 
@@ -116,6 +136,7 @@ class PID:
         heating_type="radiator",
         heater_thermal_time_constant=None,
         temperature_unit="°C",
+        recovery_pwm_seconds=0.0,
     ):
         """A PID controller using proportional-on-error and derivative-on-measurement.
         :param kp: Proportional coefficient.
@@ -198,7 +219,12 @@ class PID:
         self._heating_type = heating_type
         self._auto_apply_count = 0
         self._thermal_recovery = (
-            ThermalRecovery(heater_thermal_time_constant, temperature_unit)
+            ThermalRecovery(
+                heater_thermal_time_constant,
+                temperature_unit,
+                tolerance_k=cold_tolerance * (5.0 / 9.0 if temperature_unit == "°F" else 1.0),
+                pwm_seconds=recovery_pwm_seconds,
+            )
             if heater_thermal_time_constant is not None
             else None
         )
